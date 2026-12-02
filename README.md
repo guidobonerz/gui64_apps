@@ -27,6 +27,10 @@ Screenshots show the GUI64 Mac version.
 
   ![RainRadar](screenshots/RainRadar.png)
 
+- [FlightRadar](FlightRadar/) - The flights around a place or geo coordinates, sorted by distance, in a table: flight number, aircraft vendor and model, altitude, distance, direction, origin and destination, callsign and registration. CRSR left/right scrolls the columns, CRSR up/down the lines (further flights are loaded page by page). The radius (25, 50 or 100 km) is chosen in the menu, the list is refreshed every minute. Fetched via the Ultimate Command Interface
+
+  ![FlightRadar](screenshots/FlightRadar.png)
+
 - [Roaches](Roaches/) - Fun App
 
   ![Roaches](screenshots/Roaches.png)

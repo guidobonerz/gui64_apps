@@ -1,0 +1,2744 @@
+!to "FlightRadar.d64",d64,"flightradar.gui","flightradar disk"
+
+; FlightRadar - flights around a place (GUI64, MAC and WIN design)
+;
+; Choose "Name" or "Koordinaten", enter a place name or coordinates
+; ("51.08,6.32" or "51.08 6.32") and press RETURN (or click "Refresh").
+; A name is looked up with the Open-Meteo geocoding API. Then the app
+; loads the aircraft that are in the air around the place (Flightradar24
+; feed) and lists them sorted by distance in a table (a GUI64 list box
+; with a header of its own):
+; flight number, manufacturer and type of the aircraft (ICAO type
+; designator), altitude in feet, distance in km, direction (N, NO, O,
+; SO, S, SW, W, NW) as seen from the place, airports of origin and
+; destination (IATA codes, if known), callsign and registration.
+; The table is wider and longer than the window: CRSR left/right
+; scrolls the columns (the flight number stays), CRSR up/down the lines.
+; Only a page of 14 flights fits into the memory: scrolling beyond it
+; loads the feed again and keeps the next (or previous) 14.
+; The radius (25, 50 or 100 km) is chosen in the menu.
+; The list is refreshed every minute while the window is active.
+;
+; Network: Ultimate 64 / Ultimate II+ / C64U, "Command Interface" must
+; be enabled in the Ultimate settings. The app talks plain HTTP over the
+; TCP socket commands of the Ultimate Command Interface (network target).
+;
+; The app only uses the GUI64 API (gui64.inc.asm) and the Ultimate
+; Command Interface registers ($df1c-$df1f).
+
+!source "gui64.inc.asm"
+
+!zone Constants
+WT_FLIGHTRADAR   = 58 ; app window types start at 50
+ID_MENU_RADAR    = 10 ; menu IDs start at 10
+ID_MENU_HELP     = 11
+
+; Control indices (see Wnd_FlightRadar)
+CTRL_EDIT        = 2
+CTRL_BUTTON      = 3
+CTRL_MODE_NAME   = 7                ; radio buttons (one each, side by
+CTRL_MODE_COORDS = 8                ; side; HilIndex 0: selected)
+CTRL_HEADER      = 5
+CTRL_LIST        = 6                ; list box: lines of the table
+CT_FR_HEADER     = 50               ; app control types start at 50
+
+APP_CHAR0        = $e0              ; first app char (APP_CHARSET)
+NUM_APP_CHARS    = 16
+
+MODE_NAME        = 0                ; radio button index
+MODE_COORDS      = 1
+
+PLACE_LEN        = 16               ; max. length of the place name input
+TEXT_LEN         = 34               ; status line
+LINE_LEN         = 34               ; shown width of the flight table
+WIDE_LEN         = 60               ; its whole width
+FIX_W            = 8                ; first column: is not scrolled
+SCROLL_STOPS     = 5                ; horizontal scroll positions
+NAME_MAX         = 22               ; place name of the geocoding API
+NAME_SHOWN       = 13               ; place name shown in the status line
+NUM_MAX          = 10               ; latitude/longitude digits
+MAX_FLIGHTS      = 14               ; lines of the flight table
+ROWS             = 10               ; shown lines
+LIST_Y           = 7                ; line of the list box
+
+REFRESH_TICKS    = 600              ; 1 minute (timer ticks are 1/10 s)
+READ_TRIES       = 1500             ; socket read retries (~10 ms each)
+
+KEY_RETURN       = $fc
+
+; Fields of an aircraft in the feed:
+; "id":["hex",lat,lon,track,altitude,speed,"squawk","radar","type",
+;       "registration",time,"from","to","flight",on ground,vertical
+;       speed,"callsign",0,"airline"]
+FIELD_LAST       = 16               ; last field that is used
+; Offsets of the used fields in Rec (each one null terminated)
+REC_LAT          = 0                ; field 1
+REC_LON          = 11               ; field 2
+REC_ALT          = 22               ; field 4
+REC_TYPE         = 28               ; field 8
+REC_REG          = 33               ; field 9
+REC_FROM         = 41               ; field 11
+REC_TO           = 45               ; field 12
+REC_FLIGHT       = 49               ; field 13
+REC_CALL         = 57               ; field 16
+REC_SIZE         = 65
+
+; Ultimate Command Interface
+UCI_CONTROL      = $df1c            ; write
+UCI_STATUS       = $df1c            ; read
+UCI_CMD_DATA     = $df1d            ; write
+UCI_IDENT        = $df1d            ; read ($c9)
+UCI_RESP_DATA    = $df1e
+UCI_STATUS_DATA  = $df1f
+UCI_ID           = $c9
+UCI_PUSH_CMD     = %00000001
+UCI_DATA_ACC     = %00000010
+UCI_ABORT        = %00000100
+UCI_STATE        = %00110000        ; 00 idle, 01 busy, 10/11 data
+UCI_STATE_BUSY   = %00010000
+UCI_STAT_AV      = %01000000
+UCI_TARGET_NET   = 3
+NET_TCP_CONNECT  = $07
+NET_SOCKET_CLOSE = $09
+NET_SOCKET_READ  = $10
+NET_SOCKET_WRITE = $11
+READ_CHUNK       = 256
+
+!zone Init
+*=$b000
+                lda #WT_FLIGHTRADAR             ; look for window with type "WT_FLIGHTRADAR"
+                sta Param0                      ;
+                jsr GUI_FindWndByType           ;
+                bcc +                           ; if not found, start app
+                stx Param0                      ; otherwise, make this window
+                jmp GUI_SelectTopWindow         ; the top window and leave
+                ; Start app
++               ldx #<CharList                  ; Register the chars of the
+                ldy #>CharList                  ; table header
+                lda #NUM_APP_CHARS
+                jsr GUI_RegisterChars
+                ldx #<CtrlAction                ; Behavior and look of the
+                ldy #>CtrlAction                ; table header control
+                jsr GUI_SetCtrlActionsRoutine
+                ldx #<PaintCtrls
+                ldy #>PaintCtrls
+                jsr GUI_SetPaintCtrlsRoutine
+                ldx #<Wnd_FlightRadar           ; Create the window with
+                ldy #>Wnd_FlightRadar           ; its controls
+                jsr GUI_CreateWindowEx          ;
+                ;
+                jsr GUI_GetDesign               ; Z=1: WIN, Z=0: MAC
+                bne +
+                dec WindowPosY                  ; WIN: top line of the screen,
+                !byte $2c                       ; so that it ends above the
+                                                ; task bar (skip the next one)
++               dec WindowHeight                ; MAC: the menu bar is not in
+                jsr GUI_UpdateWindow            ; the window
+                ; Menu
+                jsr GUI_SelectControl0          ; Associate the menu bar
+                ldx #<Str_FRMenubar             ; strings with control 0
+                ldy #>Str_FRMenubar             ;
+                lda #2                          ; 2 strings
+                jsr GUI_SetCtrlStringList       ;
+                ; Table: the list box shows the lines in RowBuf
+                lda #CTRL_LIST
+                jsr GUI_SelectControl
+                lda #$ff                        ; no line highlighted
+                sta ControlHilIndex
+                ldx #<RowBuf
+                ldy #>RowBuf
+                lda #ROWS
+                jsr GUI_SetCtrlStringList
+                ; Input mode: name or coordinates (selected)
+                lda #CTRL_MODE_NAME
+                jsr GUI_SelectControl
+                lda #1
+                sta ControlHilIndex
+                ldx #<Str_ModeName
+                ldy #>Str_ModeName
+                lda #1
+                jsr GUI_SetCtrlStringList
+                lda #CTRL_MODE_COORDS
+                jsr GUI_SelectControl
+                lda #0
+                sta ControlHilIndex
+                ldx #<Str_ModeCoords
+                ldy #>Str_ModeCoords
+                lda #1
+                jsr GUI_SetCtrlStringList
+                ; Place input
+                ldx #PLACE_LEN-1                ; preset with DefaultPlace
+-               lda #" "                        ; (filled up with spaces)
+                sta EditBuf,x
+                dex
+                bpl -
+                ldx #0
+-               lda DefaultPlace,x
+                beq +
+                sta EditBuf,x
+                inx
+                cpx #PLACE_LEN
+                bne -
++               stx PendingFetch                ; fetch at once if preset
+                txa
+                pha                             ; caret position
+                lda #CTRL_EDIT
+                jsr GUI_SelectControl
+                lda #<Forbidden                 ; chars that would break
+                sta ControlIndex+EditSL_Forbidden ; the URL
+                lda #>Forbidden
+                sta ControlIndex+EditSL_Forbidden+1
+                ldx #<EditBuf
+                ldy #>EditBuf
+                jsr GUI_SetCtrlString
+                pla
+                ldx #PLACE_LEN
+                jsr GUI_SetEditSLInfo
+                jsr FocusEdit
+                ;
+                ldx #<TimerProc                 ; auto refresh
+                ldy #>TimerProc                 ; (every 1/10 second)
+                jsr GUI_InitTimer
+                jmp GUI_StartTimer
+
+; Keyboard input goes to the place input
+FocusEdit       lda #CTRL_EDIT
+                sta WindowFocCtrl
+                jmp GUI_UpdateWindow
+
+; Timer handler (GUI64 main loop, not IRQ): first fetch of a preset place
+; and refresh every minute
+TimerProc       lda RefreshCnt                  ; count ticks up to
+                cmp #<REFRESH_TICKS             ; REFRESH_TICKS
+                lda RefreshCnt+1
+                sbc #>REFRESH_TICKS
+                bcs +
+                inc RefreshCnt
+                bne +
+                inc RefreshCnt+1
++               lda WindowType                  ; only while the window is
+                cmp #WT_FLIGHTRADAR             ; the current one,
+                bne .rts
+                lda WindowBits                  ; not minimized
+                and #BIT_WND_ISMINIMIZED
+                bne .rts
+                lda ProgramMode                 ; and no menu or dialog is
+                bne .rts                        ; open
+                lda PendingFetch
+                beq +
+                jmp DoFetch
++               lda HaveCoords                  ; refresh due?
+                beq .rts
+                lda RefreshCnt
+                cmp #<REFRESH_TICKS
+                lda RefreshCnt+1
+                sbc #>REFRESH_TICKS
+                bcc .rts
+                jmp Refresh
+.rts            rts
+
+!zone WndProc
+; Window Proc (event handler for window)
+FR_WndProc      lda wndParam0                   ; keys go to the place input:
+                cmp #EC_KEYPRESS                ; GUI64 passes them to the
+                bne +                           ; selected control, which is
+                lda wndParam1                   ; the last painted one after
+                bne +                           ; a repaint
+                lda actkey                      ; (but not the cursor keys:
+                cmp #KEYCODE_CRSR_LR            ; they scroll the table, so
+                beq .crsr                       ; the list box gets them, which
+                cmp #KEYCODE_CRSR_UD            ; ignores them)
+                beq .crsr
+                jsr FocusEdit
+                lda #CTRL_EDIT
+                !byte $2c                       ; (skip the next instruction)
+.crsr           lda #CTRL_LIST
+                jsr GUI_SelectControl
++               jsr GUI_StdWndProc              ; MUST always be called
+                lda wndParam0                   ; app shuts down (window closed)?
+                cmp #EC_SHUTDOWN
+                bne +
+                jmp GUI_StopTimer               ; then stop the timer
++               lda wndParam1                   ; ProgramMode
+                bmi .leave                      ; leave in dialog mode
+                beq .normal                     ; normal mode
+                ; menu mode
+                lda wndParam0                   ; event code
+                cmp #EC_LBTNPRESS               ;
+                bne .leave                      ;
+                jsr GUI_IsInCurMenu             ; mouse in current menu?
+                bcc .leave                      ;
+                jsr GUI_GetCurMenuID            ;
+                cmp #ID_MENU_RADAR              ;
+                bne +                           ;
+                jmp RadarMenuClicked            ;
++               jmp HelpMenuClicked             ;
+.normal         lda wndParam0                   ; event code
+                cmp #EC_KEYPRESS                ;
+                bne +                           ;
+                lda actkey                      ; RETURN: fetch
+                cmp #KEY_RETURN                 ; (other keys go to the
+                bne ++                          ; place input)
+                jmp DoFetch                     ;
+++              jmp ScrollKey                   ; cursor keys: scroll
++               cmp #EC_LBTNPRESS               ; radio button clicked?
+                bne +
+                jmp SyncMode
++               cmp #EC_LBTNRELEASE             ; left mouse button released?
+                bne .leave
+                jsr GUI_IsInCurControl          ; mouse in a control?
+                bcc .focus
+                lda ControlIndex
+                cmp #CTRL_BUTTON                ; the button?
+                bne +
+                jmp DoFetch
+.focus          jmp FocusEdit                   ; keys go to the input again
+.leave          rts
+
+; Two radio buttons side by side: GUI64 selects a clicked one (HilIndex
+; 0), so if the one of the other mode got selected, switch the mode and
+; deselect the one of the old mode
+SyncMode        lda Mode
+                eor #1
+                clc
+                adc #CTRL_MODE_NAME
+                jsr GUI_SelectControl           ; the other mode's button
+                lda ControlHilIndex
+                bne .leave                      ; not clicked
+                lda Mode                        ; deselect the old one
+                clc
+                adc #CTRL_MODE_NAME
+                jsr GUI_SelectControl
+                lda #1
+                sta ControlHilIndex
+                jsr GUI_UpdateControl
+                lda Mode
+                eor #1
+                sta Mode
+                ldx #<Msg_HintName
+                ldy #>Msg_HintName
+                lda Mode
+                beq +
+                ldx #<Msg_HintCoords
+                ldy #>Msg_HintCoords
++               jmp ShowStatusFocus
+
+; Cursor keys (A: key): left/right scrolls the columns of the table,
+; up/down its lines
+ScrollKey       cmp #KEYCODE_CRSR_LR
+                bne .upDown
+                lda key_shifted
+                bne .left
+                lda HScroll                     ; right
+                cmp #SCROLL_STOPS-1
+                bcs .rts
+                inc HScroll
+                bne .show
+.left           lda HScroll
+                beq .rts
+                dec HScroll
+                jmp .show
+.upDown         cmp #KEYCODE_CRSR_UD
+                bne .rts
+                lda key_shifted
+                bne .up
+                lda TopRow                      ; down: are there more lines?
+                clc
+                adc #ROWS
+                cmp Count
+                bcs +
+                inc TopRow
+                bne .show
++               lda Base                        ; more flights than the
+                clc                             ; pages up to here?
+                adc Count
+                bcs .rts
+                cmp Total
+                bcs .rts
+                sta Base
+                inc Page                        ; next page, from its top
+                lda #0
+                beq .load
+.up             lda TopRow
+                beq +
+                dec TopRow
+.show           jsr BuildList
+                jmp ShowCount
++               lda Page
+                beq .rts
+                sec
+                lda Base
+                sbc #MAX_FLIGHTS
+                dec Page                        ; previous page, its end
+                bne +
+                lda #0
++               sta Base
+                lda #$ff                        ; (BuildList corrects it)
+.load           sta TopRow
+                jsr Refresh
+                jmp FocusEdit
+.rts            rts
+
+ResetPage       lda #0
+                sta Page
+                sta Base
+                sta TopRow
+                rts
+
+; X is ControlType
+CtrlAction      rts                             ; (events: see window proc)
+
+; Paints the table header: inverted, i.e. chars of its own in the
+; window color (GUI64's chars are always dark on the cell color)
+; X is ControlType, FDFE points to the position of the control in the
+; paint buffer, 0203 to the one in the color buffer
+PaintCtrls      cpx #CT_FR_HEADER
+                bne ++
+                jsr GUI_GetCSTMWindowColor
+                sta PaintClr
+                ldy #LINE_LEN-1
+-               lda HeaderBuf,y
+                sta (ZP_FD),y
+                lda PaintClr
+                sta ($02),y
+                dey
+                bpl -
+++              rts
+
+; Invoked when an item in the radar menu was clicked
+RadarMenuClicked
+                lda CurMenuItem                 ; 0: Refresh
+                bne +
+                jmp DoFetch
++               cmp #4
+                bne +
+                jsr GUI_KillCurWindow           ; 4: Quit (sends EC_SHUTDOWN,
+                jmp GUI_Repaint                 ; which stops the timer)
++               sec                             ; 1-3: radius
+                sbc #1
+                sta RangeIdx
+                jsr ResetPage
+                lda HaveCoords
+                bne +
+                jmp DoFetch
++               jsr Refresh
+                jmp FocusEdit
+
+HelpMenuClicked lda CurMenuItem
+                bne +
+                ldx #<Str_Mess_Help             ; 0: Help
+                ldy #>Str_Mess_Help
+                jmp GUI_ShowMessage
++               ldx #<Str_Mess_About            ; 1: About
+                ldy #>Str_Mess_About
+                jmp GUI_ShowMessage
+
+!zone DoFetch
+; Looks up the entered place and loads its flights
+DoFetch         lda #0
+                sta PendingFetch
+                jsr ReadInput
+                lda InputLen
+                bne +
+                ldx #<Msg_EnterPlace
+                ldy #>Msg_EnterPlace
+                jmp ShowStatusFocus
++               lda UCI_IDENT                   ; Ultimate Command Interface?
+                cmp #UCI_ID
+UciCheck        beq +
+                ldx #<Msg_NoUltimate
+                ldy #>Msg_NoUltimate
+                jmp ShowStatusFocus
++               lda #CTRL_MODE_NAME             ; mode as shown by the radio
+                jsr GUI_SelectControl           ; buttons
+                lda ControlHilIndex             ; 0: "Name" selected
+                beq +
+                lda #MODE_COORDS
++               sta Mode
+                beq .byName
+                jsr ParseCoords                 ; coordinates: no lookup
+                bcs .found
+.badCoords      ldx #<Msg_BadCoords
+                ldy #>Msg_BadCoords
+                jmp ShowStatusFocus
+.byName         ldx #<Msg_Search
+                ldy #>Msg_Search
+                jsr ShowStatus
+                ; 1st query: "ae", "oe", "ue" replaced by umlauts
+                lda #0
+                sta GeoFound
+                lda #1
+                jsr GeoQuery
+                bcs .netError
+                lda DidSubst                    ; nothing replaced: done
+                beq .geoDone
+                lda GeoFound                    ; found the place as typed
+                beq +                           ; (except for the umlauts)?
+                jsr NameMatches
+                bcs .geoDone
++               ; 2nd query: as typed (e.g. "Soest")
+                lda #0
+                jsr GeoQuery
+                bcs .netError
+.geoDone        lda GeoFound
+                bne .found
+                ldx #<Msg_NotFound
+                ldy #>Msg_NotFound
+                jmp ShowStatusFocus
+.found          jsr CalcBounds                  ; (C=0: not on earth)
+                bcc .badCoords
+                jsr ResetPage                   ; new place: first lines
+                lda #1
+                sta HaveCoords
+                jsr Refresh
+                jmp FocusEdit
+.netError       ldx #<Msg_NetError
+                ldy #>Msg_NetError
+                jmp ShowStatusFocus
+
+; Loads the flights around the found place
+Refresh         lda #0
+                sta RefreshCnt
+                sta RefreshCnt+1
+                ldx #<Msg_Load
+                ldy #>Msg_Load
+                jsr ShowStatus
+                jsr CalcBounds                  ; (the radius may have changed)
+                jsr BuildFlightReq
+                lda #0                          ; the answer is parsed while
+                sta PState                      ; it is received (see Feed)
+                sta Count
+                sta Total
+                sta TieCnt
+                lda #1
+                sta RxMode
+                ldx #<Host_Flights
+                ldy #>Host_Flights
+                jsr HttpGet
+                lda #0
+                sta RxMode
+                bcc +
+                ldx #<Msg_NetError
+                ldy #>Msg_NetError
+                bne .fail
++               lda PState                      ; no JSON received?
+                bne +
+                ldx #<Msg_NoData
+                ldy #>Msg_NoData
+.fail           txa
+                pha
+                tya
+                pha
+                jsr BuildList
+                pla
+                tay
+                pla
+                tax
+                jmp ShowStatus
++               jsr BuildList
+                ; Where the next page starts: behind the last flight of this
+                ; one, i.e. at its distance, behind the flights that have
+                ; this distance and are on the pages up to here
+                ldx Count
+                beq ShowCount
+                ldy Page
+                lda DistTab-1,x
+                sta PgKm+1,y
+                cmp PgKm,y
+                bne +
+                lda PgSkip,y
+                !byte $2c                       ; (skip the next instruction)
++               lda #0
+                sta PgSkip+1,y
+-               lda DistTab-1,x
+                cmp PgKm+1,y
+                bne ShowCount
+                lda PgSkip+1,y
+                clc
+                adc #1
+                sta PgSkip+1,y
+                dex
+                bne -
+                ; fall through
+; Status line: "New York: 17-26/72, 50 km" (shown flights/all of them)
+ShowCount       ldx #<StatusText
+                ldy #>StatusText
+                jsr OutInit
+                ldx #0
+-               cpx PlaceNameLen
+                beq +
+                cpx #NAME_SHOWN
+                beq +
+                lda PlaceName,x
+                jsr Asc2Pet
+                jsr OutCharX
+                inx
+                bne -
++               lda #":"
+                jsr OutChar
+                lda #" "
+                jsr OutChar
+                lda Count                       ; first shown one
+                beq +
+                lda Base
+                sec
+                adc TopRow
++               sta First
+                jsr OutDec8
+                lda #"-"
+                jsr OutChar
+                sec                             ; last shown one
+                lda Count
+                sbc TopRow
+                cmp #ROWS
+                bcc +
+                lda #ROWS
++               tax
+                beq +
+                dex
++               txa
+                clc
+                adc First
+                jsr OutDec8
+                lda #"/"
+                jsr OutChar
+                lda Total
+                jsr OutDec8
+                lda #","
+                jsr OutChar
+                lda #" "
+                jsr OutChar
+                ldx RangeIdx
+                lda RangeKm,x
+                jsr OutDec8
+                ldx #<Txt_Km
+                ldy #>Txt_Km
+                jsr OutStr
+                lda #TEXT_LEN
+                jsr OutPad
+                jmp GUI_RepaintCurWindow
+
+; Shows the message at X/Y in the status line (and paints the window)
+ShowStatus      stx .msg
+                sty .msg+1
+                ldx #<StatusText
+                ldy #>StatusText
+                jsr OutInit
+                ldx .msg
+                ldy .msg+1
+                jsr OutStr
+                lda #TEXT_LEN
+                jsr OutPad
+                jmp GUI_RepaintCurWindow
+.msg            !word 0
+
+ShowStatusFocus jsr ShowStatus
+                jmp FocusEdit
+
+; Copies the shown part of the table to the header and the list labels
+; (flights sorted by distance): the first column and LINE_LEN - FIX_W
+; chars from the horizontal scroll position on, ROWS lines from TopRow on
+BuildList       sec                             ; scrolled too far down for
+                lda Count                       ; the flights of now?
+                sbc #ROWS
+                bcs +
+                lda #0
++               cmp TopRow
+                bcs +
+                sta TopRow
++               ldx HScroll
+                lda ScrollTab,x
+                sta ScrollOfs
+                ldy #FIX_W-1                    ; header
+-               lda HdrCodes,y
+                sta HeaderBuf,y
+                dey
+                bpl -
+                clc
+                lda ScrollOfs
+                adc #FIX_W
+                tax
+                ldy #FIX_W
+-               lda HdrCodes,x
+                sta HeaderBuf,y
+                inx
+                iny
+                cpy #LINE_LEN
+                bne -
+                ldx #0
+.row            stx Idx
+                lda RowLo,x
+                sta ZP_FD
+                lda RowHi,x
+                sta ZP_FE
+                txa
+                clc
+                adc TopRow
+                cmp Count
+                bcs .blank
+                tax
+                ldy Order,x
+                lda LineLo,y
+                sta ZP_FB
+                lda LineHi,y
+                sta ZP_FC
+                ldy #FIX_W-1                    ; first column
+-               lda (ZP_FB),y
+                sta (ZP_FD),y
+                dey
+                bpl -
+                clc                             ; the scrolled ones
+                lda ZP_FB
+                adc ScrollOfs
+                sta ZP_FB
+                bcc +
+                inc ZP_FC
++               ldy #LINE_LEN-1
+-               lda (ZP_FB),y
+                sta (ZP_FD),y
+                dey
+                cpy #FIX_W-1
+                bne -
+                beq .next
+.blank          ldy #LINE_LEN-1
+                lda #" "
+-               sta (ZP_FD),y
+                dey
+                bpl -
+.next           ldx Idx
+                inx
+                cpx #ROWS
+                bne .row
+                rts
+
+!zone Input
+; Input length without trailing spaces in InputLen,
+; the input as lower case ASCII in TypedLow
+ReadInput       ldx #PLACE_LEN
+-               lda EditBuf-1,x
+                cmp #" "
+                bne +
+                dex
+                bne -
++               stx InputLen
+                lda #0                          ; end marker (ParseCoords)
+                sta TypedLow,x
+                dex
+                bmi .done
+-               lda EditBuf,x
+                jsr Pet2AscLow
+                sta TypedLow,x
+                dex
+                bpl -
+.done           rts
+
+; C=1 if the found name (umlauts as "ae", "oe", "ue", "ss") is the input
+NameMatches     lda GeoNameLen
+                cmp InputLen
+                bne .no
+                tax
+-               dex
+                bmi .yes
+                lda GeoCmp,x
+                cmp TypedLow,x
+                beq -
+.no             clc
+                rts
+.yes            sec
+                rts
+
+; Coordinates input "lat,lon" (separated by ",", ";" or spaces): takes
+; them as place (the input as name, no country). C=1: ok
+ParseCoords     lda #<TypedLow
+                sta ZP_FB
+                lda #>TypedLow
+                sta ZP_FC
+                jsr SkipSep
+                ldx #<GeoLat
+                ldy #>GeoLat
+                jsr CopyNumber
+                stx GeoLatLen
+                txa
+                beq .bad
+                jsr PeekCh                      ; a separator must follow
+                jsr IsSep
+                bne .bad
+                jsr SkipSep
+                ldx #<GeoLon
+                ldy #>GeoLon
+                jsr CopyNumber
+                stx GeoLonLen
+                txa
+                beq .bad
+                jsr SkipSep
+                jsr PeekCh                      ; nothing else may follow
+                bne .bad
+                ldx InputLen                    ; name: the input as typed
+-               dex
+                bmi +
+                lda TypedLow,x
+                sta GeoName,x
+                jmp -
++               lda InputLen
+                sta GeoNameLen
+                jsr CommitPlace
+                sec
+                rts
+.bad            clc
+                rts
+
+; Skips separators in the received data / input at ZP_FB/FC
+SkipSep         jsr PeekCh
+                jsr IsSep
+                bne +
+                jsr IncFB
+                jmp SkipSep
++               rts
+
+; Z=1 if A is a separator
+IsSep           cmp #' '
+                beq +
+                cmp #','
+                beq +
+                cmp #';'
++               rts
+
+!zone Geocoding
+; Asks the geocoding API for the input. A=1: replace "ae", "oe", "ue"
+; by umlauts (DidSubst=1 if something was replaced).
+; C=1: network error. Found place (GeoFound=1) in Place*.
+GeoQuery        sta Subst
+                lda #0
+                sta DidSubst
+                ldx #<ReqBuf
+                ldy #>ReqBuf
+                jsr OutInit
+                ldx #<Req_Geo1
+                ldy #>Req_Geo1
+                jsr OutStr
+                lda #0
+                sta UrlIdx
+.char           ldx UrlIdx
+                cpx InputLen
+                bcs .end
+                lda TypedLow,x
+                inc UrlIdx
+                ldy Subst                       ; umlaut?
+                beq .plain
+                ldy TypedLow+1,x
+                cpy #'e'
+                bne .plain
+                inx
+                cpx InputLen
+                bcs .plain
+                ldy #2
+-               cmp UmlBase,y
+                beq .umlaut
+                dey
+                bpl -
+.plain          cmp #'a'                        ; a-z, 0-9, "-", "." as is
+                bcc +
+                cmp #'z'+1
+                bcc .out
++               cmp #'0'
+                bcc +
+                cmp #'9'+1
+                bcc .out
++               cmp #'-'
+                beq .out
+                cmp #'.'
+                beq .out
+                jsr OutHex                      ; everything else as %xx
+                jmp .char
+.out            jsr OutChar
+                jmp .char
+.umlaut         inc UrlIdx                      ; skip the "e"
+                lda #1
+                sta DidSubst
+                lda #$c3                        ; UTF-8: $c3 $a4/$b6/$bc
+                jsr OutHex
+                lda UmlUtf,y
+                jsr OutHex
+                jmp .char
+.end            ldx #<Req_Geo2
+                ldy #>Req_Geo2
+                jsr OutStr
+                ldx #<Host_Geo
+                ldy #>Host_Geo
+                jsr HttpGet
+                bcs .rts
+                jsr ParseGeo
+                bcc +
+                jsr CommitPlace
++               clc
+.rts            rts
+
+; Writes A as "%xx"
+OutHex          pha
+                lda #'%'
+                jsr OutChar
+                pla
+                pha
+                lsr
+                lsr
+                lsr
+                lsr
+                tax
+                lda HexDigits,x
+                jsr OutChar
+                pla
+                and #$0f
+                tax
+                lda HexDigits,x
+                jmp OutChar
+
+; Takes the parsed place (GeoName, GeoLat, GeoLon)
+CommitPlace     lda #1
+                sta GeoFound
+                ldx #NAME_MAX-1
+-               lda GeoName,x
+                sta PlaceName,x
+                dex
+                bpl -
+                lda GeoNameLen
+                sta PlaceNameLen
+                ldx #NUM_MAX-1
+-               lda GeoLat,x
+                sta PlaceLat,x
+                lda GeoLon,x
+                sta PlaceLon,x
+                dex
+                bpl -
+                lda GeoLatLen
+                sta PlaceLatLen
+                lda GeoLonLen
+                sta PlaceLonLen
+                rts
+
+!zone ParseGeo
+; Parses the JSON answer of the geocoding API. C=1: found
+ParseGeo        ldx #<Pat_Lat
+                ldy #>Pat_Lat
+                jsr FindFromStart
+                bcs +
+                rts                             ; no results (C=0)
++               ldx #<GeoLat
+                ldy #>GeoLat
+                jsr CopyNumber
+                stx GeoLatLen
+                ldx #<Pat_Lon
+                ldy #>Pat_Lon
+                jsr FindFromStart
+                bcc .rts
+                ldx #<GeoLon
+                ldy #>GeoLon
+                jsr CopyNumber
+                stx GeoLonLen
+                lda #0
+                sta GeoNameLen
+                ldx #<Pat_Name
+                ldy #>Pat_Name
+                jsr FindFromStart
+                bcc .ok
+.name           jsr NextCh                      ; copy up to the closing quote
+                beq .ok
+                cmp #'"'
+                beq .ok
+                cmp #$c3                        ; UTF-8 umlaut?
+                bne .plain
+                jsr NextCh
+                ldx #6
+-               cmp UmlCode,x
+                beq .umlaut
+                dex
+                bpl -
+                bmi .name                       ; other chars are left out
+.umlaut         stx UmlIdx
+                lda UmlText1,x
+                jsr NameChar
+                ldx UmlIdx
+                lda UmlText2,x
+                jsr NameChar
+                jmp .name
+.plain          cmp #$80                        ; other non-ASCII bytes
+                bcs .name                       ; are left out
+                jsr NameChar
+                jmp .name
+.ok             sec
+.rts            rts
+
+; Appends A to GeoName and lower case A to GeoCmp
+NameChar        ldx GeoNameLen
+                cpx #NAME_MAX
+                bcs +
+                sta GeoName,x
+                jsr LowerAsc
+                sta GeoCmp,x
+                inc GeoNameLen
++               rts
+
+; Copies a number (digits, "-", ".") to the buffer at X/Y, length in X
+CopyNumber      stx .dst+1
+                sty .dst+2
+                ldx #0
+-               jsr PeekCh
+                cmp #'-'
+                beq +
+                cmp #'.'
+                beq +
+                cmp #'0'
+                bcc .done
+                cmp #'9'+1
+                bcs .done
++               cpx #NUM_MAX
+                bcs .done
+.dst            sta $ffff,x
+                inx
+                jsr IncFB
+                jmp -
+.done           rts
+
+!zone Bounds
+; Place (PlaceLat, PlaceLon) to 1/100 degrees (CLat, CLon), the cosine
+; of its latitude and the size of the area that is asked for.
+; C=1: ok, C=0: no valid coordinates
+CalcBounds      ldx PlaceLatLen
+                lda #0
+                sta NumBuf,x
+-               dex
+                bmi +
+                lda PlaceLat,x
+                sta NumBuf,x
+                jmp -
++               jsr ParseDeg
+                bcs +
+.bad1           clc
+                rts
++               lda Deg
+                sta CLat
+                lda Deg+1
+                sta CLat+1
+                jsr AbsDeg
+                lda Deg                         ; at most 90 degrees
+                cmp #<9001
+                lda Deg+1
+                sbc #>9001
+                bcs .bad1
+                lda Deg                         ; cosine of the latitude
+                sta DivLo                       ; (* 256)
+                lda Deg+1
+                sta DivHi
+                lda #100
+                jsr Div16
+                ldx DivLo
+                lda CosTab,x
+                sta Cos
+                ;
+                ldx PlaceLonLen
+                lda #0
+                sta NumBuf,x
+-               dex
+                bmi +
+                lda PlaceLon,x
+                sta NumBuf,x
+                jmp -
++               jsr ParseDeg
+                bcc .bad
+                lda Deg
+                sta CLon
+                lda Deg+1
+                sta CLon+1
+                jsr AbsDeg
+                lda Deg                         ; at most 180 degrees
+                cmp #<18001
+                lda Deg+1
+                sbc #>18001
+                bcs .bad
+                ; Half height of the area in 1/100 degrees of latitude,
+                ; half width in 1/100 degrees of longitude (/ cosine)
+                ldx RangeIdx
+                lda LatHalfTab,x
+                sta LatHalf
+                sta DivHi
+                lda #0
+                sta DivLo
+                lda Cos
+                jsr Div16
+                lda DivLo
+                sta LonHalf
+                lda DivHi
+                sta LonHalf+1
+                sec
+                rts
+.bad            clc
+                rts
+
+; Parses the null terminated number in NumBuf ("-12.3456") to signed
+; 1/100 degrees in Deg. C=1: ok, C=0: more than 180 degrees
+ParseDeg        ldx #0
+                stx Deg
+                stx Deg+1
+                stx Neg
+                lda NumBuf
+                cmp #'-'
+                bne .int
+                inc Neg
+                inx
+.int            lda NumBuf,x                    ; integer part
+                sec
+                sbc #'0'
+                cmp #10
+                bcs .intEnd
+                sta DegDigit
+                jsr DegAddDigit
+                lda Deg+1
+                bne .over
+                lda Deg
+                cmp #181
+                bcs .over
+                inx
+                bne .int
+.intEnd         lda NumBuf,x
+                cmp #'.'
+                bne +
+                inx
++               ldy #2                          ; two decimals (missing
+.frac           lda NumBuf,x                    ; ones are 0)
+                sec
+                sbc #'0'
+                cmp #10
+                bcc +
+                lda #0
+                beq ++
++               inx
+++              sta DegDigit
+                jsr DegAddDigit
+                dey
+                bne .frac
+                lda NumBuf,x                    ; third decimal: round
+                cmp #'5'
+                bcc +
+                cmp #'9'+1
+                bcs +
+                inc Deg
+                bne +
+                inc Deg+1
++               lda Neg
+                beq +
+                jsr NegDeg
++               sec
+                rts
+.over            clc
+                rts
+
+; Deg = Deg * 10 + DegDigit (X, Y are preserved)
+DegAddDigit     lda Deg+1
+                sta DegTmp+1
+                lda Deg
+                sta DegTmp
+                asl Deg                         ; * 2
+                rol Deg+1
+                asl Deg                         ; * 4
+                rol Deg+1
+                clc                             ; * 5
+                lda Deg
+                adc DegTmp
+                sta Deg
+                lda Deg+1
+                adc DegTmp+1
+                sta Deg+1
+                asl Deg                         ; * 10
+                rol Deg+1
+                clc
+                lda Deg
+                adc DegDigit
+                sta Deg
+                bcc +
+                inc Deg+1
++               rts
+
+; Deg = |Deg|, A=1 (Z=0) if it was negative, otherwise A=0 (Z=1)
+AbsDeg          lda Deg+1
+                bpl +
+                jsr NegDeg
+                lda #1
+                rts
++               lda #0
+                rts
+
+NegDeg          sec
+                lda #0
+                sbc Deg
+                sta Deg
+                lda #0
+                sbc Deg+1
+                sta Deg+1
+                rts
+
+; Builds the HTTP request for the flights in the area around the place
+; ("bounds=" north, south, west, east)
+BuildFlightReq  ldx #<ReqBuf
+                ldy #>ReqBuf
+                jsr OutInit
+                ldx #<Req_Fl1
+                ldy #>Req_Fl1
+                jsr OutStr
+                clc                             ; north
+                lda CLat
+                adc LatHalf
+                sta Deg
+                lda CLat+1
+                adc #0
+                sta Deg+1
+                jsr OutDeg
+                lda #','
+                jsr OutChar
+                sec                             ; south
+                lda CLat
+                sbc LatHalf
+                sta Deg
+                lda CLat+1
+                sbc #0
+                sta Deg+1
+                jsr OutDeg
+                lda #','
+                jsr OutChar
+                sec                             ; west
+                lda CLon
+                sbc LonHalf
+                sta Deg
+                lda CLon+1
+                sbc LonHalf+1
+                sta Deg+1
+                jsr OutDeg
+                lda #','
+                jsr OutChar
+                clc                             ; east
+                lda CLon
+                adc LonHalf
+                sta Deg
+                lda CLon+1
+                adc LonHalf+1
+                sta Deg+1
+                jsr OutDeg
+                ldx #<Req_Fl2
+                ldy #>Req_Fl2
+                jmp OutStr
+
+; Writes Deg (1/100 degrees) as "-12.34"
+OutDeg          jsr AbsDeg
+                beq +
+                lda #'-'
+                jsr OutChar
++               lda Deg
+                sta DivLo
+                lda Deg+1
+                sta DivHi
+                lda #100
+                jsr Div16
+                pha                             ; decimals
+                jsr OutDec16
+                lda #'.'
+                jsr OutChar
+                pla
+                sta DivLo
+                lda #0
+                sta DivHi
+                lda #10
+                jsr Div16
+                pha
+                lda DivLo
+                ora #'0'
+                jsr OutChar
+                pla
+                ora #'0'
+                jmp OutChar
+
+!zone Feed
+; Parser of the flight feed: gets the received data byte by byte (in A)
+; while it is received, as it is too long for a buffer. Collects the
+; used fields of each aircraft in Rec.
+; Must not change ZP_FB-ZP_FE (HttpGet).
+Feed            ldx PState
+                bne +
+                cmp #'{'                        ; 0: HTTP header, wait for
+                bne .rts                        ; the start of the JSON
+                inc PState
+.rts            rts
++               dex
+                bne .inRec
+                cmp #'['                        ; 1: wait for an aircraft
+                bne .rts
+                ldx #REC_SIZE-1
+                lda #0
+-               sta Rec,x
+                dex
+                bpl -
+                sta Field
+                sta FieldLen
+                sta InQuote
+                inc PState
+                rts
+.inRec          cmp #$22                        ; 2: in an aircraft (quote)
+                bne +
+                lda InQuote
+                eor #1
+                sta InQuote
+                rts
++               ldx InQuote
+                bne .store
+                cmp #','                        ; next field
+                bne +
+                lda #0
+                sta FieldLen
+                inc Field
+                bne .rts
+                dec Field
+                rts
++               cmp #']'                        ; end of the aircraft
+                bne .store
+                dec PState
+                jmp EndRecord
+.store          cmp #'!'                        ; no spaces
+                bcc .rts
+                sta FeedCh
+                ldx Field
+                cpx #FIELD_LAST+1
+                bcs .rts
+                lda FieldLen
+                cmp FieldMax,x
+                bcs .rts
+                adc FieldOfs,x                  ; (C=0)
+                tax
+                lda FeedCh
+                sta Rec,x
+                inc FieldLen
+                rts
+
+; An aircraft is complete: if it is within the radius, it is counted
+; and gets into the list of the nearest ones
+EndRecord       lda Field
+                cmp #FIELD_LAST
+                bcc .skip
+                ldx #REC_LAT                    ; distance to the north in
+                jsr RecToNum                    ; 1/100 degrees of latitude
+                jsr ParseDeg                    ; (1.11 km)
+                bcc .skip
+                sec
+                lda Deg
+                sbc CLat
+                sta Deg
+                lda Deg+1
+                sbc CLat+1
+                sta Deg+1
+                jsr AbsDeg
+                sta SignY                       ; 1: south
+                lda Deg+1
+                bne .skip
+                lda Deg
+                bmi .skip
+                sta Ay
+                ldx #REC_LON                    ; distance to the east in the
+                jsr RecToNum                    ; same unit: degrees of
+                jsr ParseDeg                    ; longitude * cosine
+                bcc .skip
+                sec
+                lda Deg
+                sbc CLon
+                sta Deg
+                lda Deg+1
+                sbc CLon+1
+                sta Deg+1
+                jsr AbsDeg
+                sta SignX                       ; 1: west
+                lda Deg
+                sta MulA
+                lda Deg+1
+                sta MulA+1
+                lda Cos
+                sta MulB
+                jsr Mul16x8
+                lda Prod+2
+                bne .skip
+                lda Prod                        ; (rounded)
+                cmp #$80
+                lda Prod+1
+                adc #0
+                bpl +
+.skip           rts
++               sta Ax
+                ldx #1                          ; X: east/west is longer
+                ldy Ay
+                cmp Ay
+                bcs +
+                dex
+                tya
+                ldy Ax
++               stx XIsMax
+                sta Max
+                sty Min
+                ; Distance: square root of Ax^2 + Ay^2
+                lda Ax
+                jsr Square
+                lda Prod
+                sta Sum
+                lda Prod+1
+                sta Sum+1
+                lda Ay
+                jsr Square
+                clc
+                lda Sum
+                adc Prod
+                sta Sum
+                lda Sum+1
+                adc Prod+1
+                sta Sum+1
+                lda #1                          ; subtract 1, 3, 5, ...
+                sta Odd
+                lda #0
+                sta Odd+1
+                sta Tmp                         ; the root
+-               lda Sum
+                cmp Odd
+                lda Sum+1
+                sbc Odd+1
+                bcc +
+                lda Sum                         ; (C=1)
+                sbc Odd
+                sta Sum
+                lda Sum+1
+                sbc Odd+1
+                sta Sum+1
+                clc
+                lda Odd
+                adc #2
+                sta Odd
+                bcc ++
+                inc Odd+1
+++              inc Tmp
+                bne -
++               lda Sum+1                       ; remainder > root: round up
+                bne +
+                lda Tmp
+                cmp Sum
+                bcs ++
++               inc Tmp
+++              lda Tmp                         ; in km: * 1.11
+                sta MulA                        ; (1 + 28/256, rounded)
+                lda #0
+                sta MulA+1
+                lda #28
+                sta MulB
+                jsr Mul16x8
+                lda Prod
+                cmp #$80
+                lda Prod+1
+                adc Tmp
+                sta Km
+                ldx RangeIdx                    ; within the radius?
+                lda RangeKm,x
+                cmp Km
+                bcs +
+                rts
++               inc Total
+                bne +
+                dec Total
++               ; Direction
+                lda #8                          ; (no distance: none)
+                ldx Max
+                beq .dirSet
+                lda Min                         ; shorter side * 2.5 <
+                asl                             ; longer side: N, O, S, W
+                sta Tmp
+                lda Min
+                lsr
+                clc
+                adc Tmp
+                bcs .diag
+                cmp Max
+                bcs .diag
+                lda XIsMax
+                beq .ns
+                lda #2                          ; O
+                ldx SignX
+                beq .dirSet
+                lda #6                          ; W
+                bne .dirSet
+.ns             lda #0                          ; N
+                ldx SignY
+                beq .dirSet
+                lda #4                          ; S
+                bne .dirSet
+.diag           lda SignY
+                asl
+                ora SignX
+                tax
+                lda DiagTab,x
+.dirSet         sta Dir
+                ; On a page before (nearer than the start of this page,
+                ; or as near and one of the first with this distance)?
+                ldx Page
+                lda Km
+                cmp PgKm,x
+                bcc .skip2
+                bne +
+                lda TieCnt
+                inc TieCnt
+                cmp PgSkip,x
+                bcc .skip2
++               ; Position in the list (sorted by distance)
+                ldx #0
+-               cpx Count
+                beq +
+                lda Km
+                cmp DistTab,x
+                bcc +
+                inx
+                bne -
++               stx Pos
+                cpx #MAX_FLIGHTS
+                bcs .skip2                      ; farther than all of them
+                lda Count
+                cmp #MAX_FLIGHTS
+                bcc +
+                lda Order+MAX_FLIGHTS-1         ; list is full: the last one
+                ldx #MAX_FLIGHTS-1              ; is dropped, the line gets
+                bne ++                          ; its slot
++               inc Count
+                tax
+++              sta Slot
+-               cpx Pos                         ; move the farther ones down
+                beq +
+                lda Order-1,x
+                sta Order,x
+                lda DistTab-1,x
+                sta DistTab,x
+                dex
+                bne -
++               lda Slot
+                sta Order,x
+                lda Km
+                sta DistTab,x
+                jmp FormatLine
+.skip2          rts
+
+; Writes the line of the aircraft in Rec to its slot:
+; "LH184   Airbus   A321   31000  12 NO  FRA-BER DLH184  D-AIRX"
+FormatLine      ldx Slot
+                ldy LineHi,x
+                lda LineLo,x
+                tax
+                jsr OutInit
+                jsr OutFlight
+                jsr FindVendor                  ; manufacturer
+                sta Tmp
+                lda #0
+                sta Tmp2
+                asl Tmp                         ; * 8
+                rol Tmp2
+                asl Tmp
+                rol Tmp2
+                asl Tmp
+                rol Tmp2
+                clc
+                lda Tmp
+                adc #<VendorTxt
+                sta .vendor+1
+                lda Tmp2
+                adc #>VendorTxt
+                sta .vendor+2
+                ldy #0
+.vendor         lda $ffff,y
+                jsr OutChar
+                iny
+                cpy #8
+                bne .vendor
+                lda #17
+                jsr OutPad
+                ldy #REC_TYPE                   ; type
+                jsr OutRec
+                ldx #0                          ; altitude (right aligned)
+-               lda Rec+REC_ALT,x
+                beq +
+                inx
+                bne -
++               stx Tmp
+                lda #29
+                sec
+                sbc Tmp
+                jsr OutPad
+                ldy #REC_ALT
+                jsr OutRec
+                lda #33
+                jsr OutKm
+                lda #34
+                jsr OutPad
+                lda Dir                         ; direction
+                asl
+                tay
+                lda DirTxt,y
+                jsr Asc2Pet
+                jsr OutChar
+                lda DirTxt+1,y
+                jsr Asc2Pet
+                jsr OutChar
+                lda #38
+                jsr OutPad
+                lda Rec+REC_FROM                ; airports (if known)
+                ora Rec+REC_TO
+                beq +
+                ldy #REC_FROM
+                jsr OutRec
+                lda #41
+                jsr OutPad
+                lda #"-"
+                jsr OutChar
+                ldy #REC_TO
+                jsr OutRec
++               lda #46
+                jsr OutPad
+                ldy #REC_CALL                   ; callsign
+                jsr OutRec
+                lda #54
+                jsr OutPad
+                ldy #REC_REG                    ; registration
+                jsr OutRec
+                lda #WIDE_LEN
+                jmp OutPad
+
+; Writes the first column (to the current line): flight number,
+; otherwise callsign, otherwise registration
+OutFlight       lda OutPos
+                clc
+                adc #8
+                pha
+                ldy #REC_FLIGHT
+                lda Rec+REC_FLIGHT
+                bne +
+                ldy #REC_CALL
+                lda Rec+REC_CALL
+                bne +
+                ldy #REC_REG
++               jsr OutRec
+                pla
+                jmp OutPad
+
+; Writes the distance right aligned, so that it ends before column A
+OutKm           sec
+                sbc #1
+                ldx Km
+                cpx #10
+                bcc +
+                sbc #1
+                cpx #100
+                bcc +
+                sbc #1
++               jsr OutPad
+                lda Km
+                jmp OutDec8
+
+; Appends the field at offset Y of Rec
+OutRec          lda Rec,y
+                beq +
+                jsr Asc2Pet
+                jsr OutChar
+                iny
+                bne OutRec
++               rts
+
+; Copies the field at offset X of Rec to NumBuf
+RecToNum        ldy #0
+-               lda Rec,x
+                sta NumBuf,y
+                beq +
+                inx
+                iny
+                cpy #NUM_MAX
+                bne -
+                lda #0
+                sta NumBuf,y
++               rts
+
+; Manufacturer of the aircraft type (ICAO type designator) in Rec:
+; index of VendorTxt in A (0: unknown). First matching entry of
+; VendorPat wins.
+FindVendor      lda #<VendorPat
+                sta .get+1
+                lda #>VendorPat
+                sta .get+2
+.entry          ldy #0
+.char           jsr .get
+                cpy #4                          ; all chars match: vendor
+                beq .hit
+                cmp #0                          ; end of the table
+                beq .hit
+                cmp #' '                        ; any rest
+                beq .rest
+                cmp #'.'                        ; end of the designator
+                bne +
+                lda Rec+REC_TYPE,y
+                beq .rest
+                bne .nextEntry
++               cmp #'#'                        ; a digit
+                bne +
+                lda Rec+REC_TYPE,y
+                cmp #'0'
+                bcc .nextEntry
+                cmp #'9'+1
+                bcs .nextEntry
+                bcc .ok
++               cmp Rec+REC_TYPE,y
+                bne .nextEntry
+.ok             iny
+                bne .char
+.rest           ldy #4
+                jsr .get
+.hit            rts
+.nextEntry      clc
+                lda .get+1
+                adc #5
+                sta .get+1
+                bcc .entry
+                inc .get+2
+                bne .entry
+.get            lda $ffff,y
+                rts
+
+!zone Math
+; Prod (16 bits) = A * A
+Square          sta MulA
+                sta MulB
+                lda #0
+                sta MulA+1
+                ; fall through
+; Prod (24 bits) = MulA (16 bits) * MulB
+Mul16x8         lda #0
+                sta MulA+2
+                sta Prod
+                sta Prod+1
+                sta Prod+2
+                ldx #8
+-               lsr MulB
+                bcc +
+                clc
+                lda Prod
+                adc MulA
+                sta Prod
+                lda Prod+1
+                adc MulA+1
+                sta Prod+1
+                lda Prod+2
+                adc MulA+2
+                sta Prod+2
++               asl MulA
+                rol MulA+1
+                rol MulA+2
+                dex
+                bne -
+                rts
+
+; DivLo/DivHi = DivLo/DivHi / A, remainder in A
+Div16           sta Divisor
+                lda #0
+                ldx #16
+-               asl DivLo
+                rol DivHi
+                rol
+                bcs +
+                cmp Divisor
+                bcc ++
++               sbc Divisor
+                inc DivLo
+++              dex
+                bne -
+                rts
+
+; Writes A as decimal number
+OutDec8         sta DivLo
+                lda #0
+                sta DivHi
+                ; fall through
+; Writes DivLo/DivHi as decimal number
+OutDec16        lda #0
+                sta Digits
+-               lda #10
+                jsr Div16
+                pha
+                inc Digits
+                lda DivLo
+                ora DivHi
+                bne -
+-               pla
+                ora #"0"
+                jsr OutChar
+                dec Digits
+                bne -
+                rts
+
+!zone Output
+; Simple text output to the buffer at X/Y (OutPos = length)
+OutInit         stx .sta+1
+                sty .sta+2
+                lda #0
+                sta OutPos
+                rts
+
+; Appends A (X is preserved)
+OutCharX        stx .x
+                jsr OutChar
+                ldx .x
+                rts
+.x              !byte 0
+
+; Appends A (Y is preserved)
+OutChar         ldx OutPos
+.sta            sta $ffff,x
+                inc OutPos
+                rts
+
+; Appends the null terminated string at X/Y
+OutStr          stx ZP_FD
+                sty ZP_FE
+                ldy #0
+-               lda (ZP_FD),y
+                beq +
+                jsr OutChar
+                iny
+                bne -
++               rts
+
+; Fills up with spaces to length A (Y is preserved)
+OutPad          sta .len
+-               lda OutPos
+                cmp .len
+                bcs +
+                lda #" "
+                jsr OutChar
+                jmp -
++               rts
+.len            !byte 0
+
+!zone Chars
+; PETSCII (input) to lower case ASCII
+Pet2AscLow      cmp #$41
+                bcc +
+                cmp #$5b
+                bcs ++
+                ora #$20                        ; $41-$5a: a-z
++               rts
+++              cmp #$c1
+                bcc +
+                cmp #$db
+                bcs +
+                sbc #$5f                        ; $c1-$da: a-z (C=0: -$60)
++               rts
+
+; ASCII to lower case ASCII
+LowerAsc        cmp #'A'
+                bcc +
+                cmp #'Z'+1
+                bcs +
+                ora #$20
++               rts
+
+; ASCII to PETSCII (X, Y are preserved)
+Asc2Pet         cmp #'A'
+                bcc +
+                cmp #'Z'+1
+                bcs ++
+                ora #$80                        ; A-Z: $c1-$da
++               rts
+++              cmp #'a'
+                bcc +
+                cmp #'z'+1
+                bcs +
+                and #$df                        ; a-z: $41-$5a
++               rts
+
+!zone Search
+; Searches the null terminated pattern at X/Y in the received data
+; from the start. C=1: found, ZP_FB/FC points behind it
+FindFromStart   lda #<RxBuf
+                sta ZP_FB
+                lda #>RxBuf
+                sta ZP_FC
+                ; fall through
+; The same from ZP_FB/FC on
+FindStr         stx ZP_FD
+                sty ZP_FE
+.try            ldy #0
+-               lda (ZP_FD),y
+                beq .found
+                cmp (ZP_FB),y
+                bne .next
+                iny
+                bne -
+.next           ldy #0
+                lda (ZP_FB),y                   ; end of data?
+                beq .notFound
+                jsr IncFB
+                jmp .try
+.found          tya
+                clc
+                adc ZP_FB
+                sta ZP_FB
+                bcc +
+                inc ZP_FC
++               sec
+                rts
+.notFound       clc
+                rts
+
+; Next char of the received data in A (Z=1: end of data)
+NextCh          jsr PeekCh
+                beq +
+                pha
+                jsr IncFB
+                pla
++               rts
+
+PeekCh          ldy #0
+                lda (ZP_FB),y
+                rts
+
+IncFB           inc ZP_FB
+                bne +
+                inc ZP_FC
++               rts
+
+!zone Http
+; HTTP GET: connects to the host at X/Y (port 80), sends the request in
+; ReqBuf (length OutPos) and receives the answer (until the server
+; closes the connection): to RxBuf (null terminated) or, if RxMode is
+; set, byte by byte to Feed.
+; C=1: no connection
+HttpGet         stx ZP_FD
+                sty ZP_FE
+                lda OutPos
+                sta ReqLen
+                jsr UciStart
+                lda #UCI_TARGET_NET             ; connect
+                sta UCI_CMD_DATA
+                lda #NET_TCP_CONNECT
+                sta UCI_CMD_DATA
+                lda #80                         ; port 80
+                sta UCI_CMD_DATA
+                lda #0
+                sta UCI_CMD_DATA
+                ldy #0                          ; host name
+-               lda (ZP_FD),y
+                sta UCI_CMD_DATA
+                beq +
+                iny
+                bne -
++               jsr UciPush
+                lda #0
+                sta StoreOn
+                jsr UciResult
+                jsr ConnectOk
+                bcc +
+                jmp .fail
++               lda Data0
+                sta Socket
+                ; Send the request
+                jsr UciStart
+                lda #UCI_TARGET_NET
+                sta UCI_CMD_DATA
+                lda #NET_SOCKET_WRITE
+                sta UCI_CMD_DATA
+                lda Socket
+                sta UCI_CMD_DATA
+                ldx #0
+-               lda ReqBuf,x
+                sta UCI_CMD_DATA
+                inx
+                cpx ReqLen
+                bne -
+                jsr UciPush
+                jsr UciResult
+                ; Receive the answer
+                lda #<RxBuf
+                sta ZP_FB
+                lda #>RxBuf
+                sta ZP_FC
+                lda #0
+                sta Tries
+                sta Tries+1
+                sta GotData
+.read           jsr UciStart
+                lda #UCI_TARGET_NET
+                sta UCI_CMD_DATA
+                lda #NET_SOCKET_READ
+                sta UCI_CMD_DATA
+                lda Socket
+                sta UCI_CMD_DATA
+                lda #<READ_CHUNK
+                sta UCI_CMD_DATA
+                lda #>READ_CHUNK
+                sta UCI_CMD_DATA
+                jsr UciPush
+                lda #1
+                sta StoreOn
+                jsr UciResult
+                lda #0
+                sta StoreOn
+                lda DataCnt+1                   ; at least the 2 length bytes?
+                bne +
+                lda DataCnt
+                cmp #2
+                bcc .wait
++               lda Data0                       ; $ffff: no data yet
+                and Data1
+                cmp #$ff
+                beq .wait
+                lda Data0                       ; 0: connection closed
+                ora Data1
+                bne .read                       ; data received: go on
+                lda GotData                     ; closed (only after the
+                bne .close                      ; first data, otherwise
+                                                ; wait some more)
+.wait           ldx #8                          ; ~10 ms
+                ldy #0
+-               dey
+                bne -
+                dex
+                bne -
+                inc Tries
+                bne +
+                inc Tries+1
++               lda Tries
+                cmp #<READ_TRIES
+                bne .read
+                lda Tries+1
+                cmp #>READ_TRIES
+                bne .read
+.close          ldy #0                          ; end of data
+                tya
+                sta (ZP_FB),y
+                jsr UciStart
+                lda #UCI_TARGET_NET
+                sta UCI_CMD_DATA
+                lda #NET_SOCKET_CLOSE
+                sta UCI_CMD_DATA
+                lda Socket
+                sta UCI_CMD_DATA
+                jsr UciPush
+                jsr UciResult
+                clc
+                rts
+.fail           lda #0                          ; no data
+                sta RxBuf
+                sec
+                rts
+
+!zone Uci
+; C=0 if the connect command returned a socket number and status "00"
+; (or no status)
+ConnectOk       lda DataCnt                     ; socket number received?
+                ora DataCnt+1
+                beq .no
+                lda StatCnt
+                beq .yes
+                lda Stat0
+                cmp #'0'
+                bne .no
+                lda Stat1
+                cmp #'0'
+                bne .no
+.yes            clc
+                rts
+.no             sec
+                rts
+
+; Ultimate Command Interface: aborts a pending command
+UciStart        lda UCI_STATUS
+                and #UCI_STATE
+                beq +
+                lda #UCI_ABORT
+                sta UCI_CONTROL
+-               lda UCI_STATUS
+                and #UCI_ABORT
+                bne -
++               rts
+
+; Pushes the command and waits until it is processed
+UciPush         lda #UCI_PUSH_CMD
+                sta UCI_CONTROL
+-               lda UCI_STATUS
+                and #UCI_STATE
+                cmp #UCI_STATE_BUSY
+                beq -
+                rts
+
+; Reads the response: first two data bytes to Data0/1, the rest (if
+; StoreOn) to ZP_FB/FC (up to the end of RxBuf) or to Feed (RxMode),
+; the first two status chars to Stat0/1. Then accepts the data.
+UciResult       lda #0
+                sta DataCnt
+                sta DataCnt+1
+                sta StatCnt
+.data           lda UCI_STATUS
+                bpl .status                     ; bit 7: data available
+                lda UCI_RESP_DATA
+                ldx DataCnt+1
+                bne .store
+                ldx DataCnt
+                bne +
+                sta Data0
+                beq .count                      ; jmp
++               dex
+                bne .store
+                sta Data1
+                jmp .count
+.store          ldx StoreOn
+                beq .count
+                stx GotData
+                ldx RxMode
+                beq +
+                jsr Feed
+                jmp .count
++               ldx ZP_FC
+                cpx #>RxBufEnd
+                bcs .count                      ; buffer full
+                ldy #0
+                sta (ZP_FB),y
+                inc ZP_FB
+                bne .count
+                inc ZP_FC
+.count          inc DataCnt
+                bne .data
+                inc DataCnt+1
+                jmp .data
+.status         lda UCI_STATUS
+                and #UCI_STAT_AV
+                beq .accept
+                lda UCI_STATUS_DATA
+                ldx StatCnt
+                cpx #2
+                bcs +
+                sta Stat0,x
+                inc StatCnt
++               jmp .status
+.accept         lda #UCI_DATA_ACC
+                sta UCI_CONTROL
+-               lda UCI_STATUS
+                and #UCI_DATA_ACC
+                bne -
+                rts
+
+!zone Data
+;----------------------------------------------------------------------
+; Data
+;----------------------------------------------------------------------
+; Place that is fetched at the start (empty: none), e.g.
+; !pet "51.08,6.32",0
+DefaultPlace    !pet 0
+
+; Variables
+PendingFetch    !byte 0
+Mode            !byte MODE_COORDS
+HScroll         !byte 0                         ; index of ScrollTab
+ScrollOfs       !byte 0
+TopRow          !byte 0                         ; first shown line
+Page            !byte 0                         ; page of MAX_FLIGHTS flights
+Base            !byte 0                         ; flights on the pages before
+First           !byte 0
+TieCnt          !byte 0
+; Start of each page: distance and number of flights with this
+; distance that are on the pages before
+PgKm            !fill 20,0
+PgSkip          !fill 20,0
+PaintClr        !byte 0                         ; (PaintCtrls only)
+RangeIdx        !byte 1                         ; 0: 25 km, 1: 50, 2: 100
+HaveCoords      !byte 0
+RefreshCnt      !word 0
+InputLen        !byte 0
+Subst           !byte 0
+DidSubst        !byte 0
+UrlIdx          !byte 0
+UmlIdx          !byte 0
+GeoFound        !byte 0
+OutPos          !byte 0
+ReqLen          !byte 0
+Socket          !byte 0
+StoreOn         !byte 0
+RxMode          !byte 0                         ; 1: received data to Feed
+GotData         !byte 0
+DataCnt         !word 0
+Data0           !byte 0
+Data1           !byte 0
+StatCnt         !byte 0
+Stat0           !byte 0
+Stat1           !byte 0
+Tries           !word 0
+DivLo           !byte 0
+DivHi           !byte 0
+Divisor         !byte 0
+Idx             !byte 0
+Digits          !byte 0
+; Place in 1/100 degrees, area
+CLat            !word 0
+CLon            !word 0
+Cos             !byte 0                         ; cosine of CLat * 256
+LatHalf         !byte 0
+LonHalf         !word 0
+Deg             !word 0
+DegTmp          !word 0
+DegDigit        !byte 0
+Neg             !byte 0
+MulA            !byte 0,0,0
+MulB            !byte 0
+Prod            !byte 0,0,0
+; Feed parser
+PState          !byte 0
+Field           !byte 0
+FieldLen        !byte 0
+InQuote         !byte 0
+FeedCh          !byte 0
+SignX           !byte 0
+SignY           !byte 0
+XIsMax          !byte 0
+Dir             !byte 0
+Ax              !byte 0
+Ay              !byte 0
+Max             !byte 0
+Min             !byte 0
+Tmp             !byte 0
+Tmp2            !byte 0
+Sum             !word 0
+Odd             !word 0
+Km              !byte 0
+Pos             !byte 0
+Slot            !byte 0
+Total           !byte 0                         ; aircraft within the radius
+Count           !byte 0                         ; aircraft in the list
+Order           !fill MAX_FLIGHTS,0             ; their slots and distances,
+DistTab         !fill MAX_FLIGHTS,0             ; sorted by distance
+
+EditBuf         !fill PLACE_LEN," "
+                !byte 0
+TypedLow        !fill PLACE_LEN+1,0
+NumBuf          !fill NUM_MAX+1,0
+GeoName         !fill NAME_MAX,0
+GeoCmp          !fill NAME_MAX,0
+GeoNameLen      !byte 0
+GeoLat          !fill NUM_MAX,0
+GeoLatLen       !byte 0
+GeoLon          !fill NUM_MAX,0
+GeoLonLen       !byte 0
+PlaceName       !fill NAME_MAX,0
+PlaceNameLen    !byte 0
+PlaceLat        !fill NUM_MAX,0
+PlaceLatLen     !byte 0
+PlaceLon        !fill NUM_MAX,0
+PlaceLonLen     !byte 0
+
+; Tables
+HexDigits       !text "0123456789ABCDEF"
+; "ae", "oe", "ue" in the input -> UTF-8 umlaut ($c3 + UmlUtf)
+UmlBase         !text "aou"
+UmlUtf          !byte $a4,$b6,$bc
+; UTF-8 umlauts ($c3 + UmlCode) in names -> two ASCII chars
+UmlCode         !byte $a4,$b6,$bc,$84,$96,$9c,$9f
+UmlText1        !text "aouAOUs"
+UmlText2        !text "eeeeees"
+; Not allowed in the place input (would break the URL)
+Forbidden       !byte $22,$23,$25,$26,$2b,$2f,$3d,$3f,0 ; " # % & + / = ?
+; Radius in km and as 1/100 degrees of latitude
+RangeKm         !byte 25,50,100
+LatHalfTab      !byte 23,45,90
+; Cosine * 256 of 0..90 degrees (at least 4)
+CosTab          !byte 255,255,255,255,255,255,255,254,254,253
+                !byte 252,251,250,249,248,247,246,245,243,242
+                !byte 241,239,237,236,234,232,230,228,226,224
+                !byte 222,219,217,215,212,210,207,204,202,199
+                !byte 196,193,190,187,184,181,178,175,171,168
+                !byte 165,161,158,154,150,147,143,139,136,132
+                !byte 128,124,120,116,112,108,104,100,96,92
+                !byte 88,83,79,75,71,66,62,58,53,49
+                !byte 44,40,36,31,27,22,18,13,9,4
+                !byte 4
+; Used fields of an aircraft: offset in Rec and max. length (0: unused)
+FieldOfs        !byte 0,REC_LAT,REC_LON,0,REC_ALT,0,0,0,REC_TYPE
+                !byte REC_REG,0,REC_FROM,REC_TO,REC_FLIGHT,0,0,REC_CALL
+FieldMax        !byte 0,10,10,0,5,0,0,0,4
+                !byte 6,0,3,3,7,0,0,7
+; Directions (ASCII): index * 2
+DirTxt          !text "N NOO SOS SWW NW  "
+; Directions between north/south (SignY) and east/west (SignX)
+DiagTab         !byte 1,7,3,5
+; Addresses of the lines (slots) and of the list labels
+LineLo          !byte <(Lines+0*WIDE_LEN),<(Lines+1*WIDE_LEN),<(Lines+2*WIDE_LEN),<(Lines+3*WIDE_LEN),<(Lines+4*WIDE_LEN),<(Lines+5*WIDE_LEN),<(Lines+6*WIDE_LEN),<(Lines+7*WIDE_LEN)
+                !byte <(Lines+8*WIDE_LEN),<(Lines+9*WIDE_LEN),<(Lines+10*WIDE_LEN),<(Lines+11*WIDE_LEN),<(Lines+12*WIDE_LEN),<(Lines+13*WIDE_LEN),<(Lines+14*WIDE_LEN),<(Lines+15*WIDE_LEN)
+LineHi          !byte >(Lines+0*WIDE_LEN),>(Lines+1*WIDE_LEN),>(Lines+2*WIDE_LEN),>(Lines+3*WIDE_LEN),>(Lines+4*WIDE_LEN),>(Lines+5*WIDE_LEN),>(Lines+6*WIDE_LEN),>(Lines+7*WIDE_LEN)
+                !byte >(Lines+8*WIDE_LEN),>(Lines+9*WIDE_LEN),>(Lines+10*WIDE_LEN),>(Lines+11*WIDE_LEN),>(Lines+12*WIDE_LEN),>(Lines+13*WIDE_LEN),>(Lines+14*WIDE_LEN),>(Lines+15*WIDE_LEN)
+; Horizontal scroll positions: first shown column behind the fixed one
+; (manufacturer, type, altitude, distance, the rest)
+ScrollTab       !byte 0,9,16,22,WIDE_LEN-LINE_LEN
+; Column titles of the table as app chars (WIDE_LEN chars):
+; "FLIGHT  VENDOR   MODEL    ALT RNG DIR FROM TO CALL    REG   "
+HdrCodes        !byte APP_CHAR0+1,APP_CHAR0+2,APP_CHAR0+3,APP_CHAR0+4,APP_CHAR0+5,APP_CHAR0+6,APP_CHAR0+0,APP_CHAR0+0,APP_CHAR0+7,APP_CHAR0+8,APP_CHAR0+9,APP_CHAR0+10
+                !byte APP_CHAR0+11,APP_CHAR0+12,APP_CHAR0+0,APP_CHAR0+0,APP_CHAR0+0,APP_CHAR0+13,APP_CHAR0+11,APP_CHAR0+10,APP_CHAR0+8,APP_CHAR0+2,APP_CHAR0+0,APP_CHAR0+0
+                !byte APP_CHAR0+0,APP_CHAR0+0,APP_CHAR0+14,APP_CHAR0+2,APP_CHAR0+6,APP_CHAR0+0,APP_CHAR0+12,APP_CHAR0+9,APP_CHAR0+4,APP_CHAR0+0,APP_CHAR0+10,APP_CHAR0+3
+                !byte APP_CHAR0+12,APP_CHAR0+0,APP_CHAR0+1,APP_CHAR0+12,APP_CHAR0+11,APP_CHAR0+13,APP_CHAR0+0,APP_CHAR0+6,APP_CHAR0+11,APP_CHAR0+0,APP_CHAR0+15,APP_CHAR0+14
+                !byte APP_CHAR0+2,APP_CHAR0+2,APP_CHAR0+0,APP_CHAR0+0,APP_CHAR0+0,APP_CHAR0+0,APP_CHAR0+12,APP_CHAR0+8,APP_CHAR0+4,APP_CHAR0+0,APP_CHAR0+0,APP_CHAR0+0
+; The shown part of them
+HeaderBuf       !fill LINE_LEN,APP_CHAR0
+; App chars: the inverted letters of the column titles
+CharList        !byte $00,$00,$00,$00,$00,$00,$00,$00 ; blank
+                !byte $00,$7e,$60,$7c,$60,$60,$60,$00 ; F
+                !byte $00,$60,$60,$60,$60,$60,$7e,$00 ; L
+                !byte $00,$7e,$18,$18,$18,$18,$7e,$00 ; I
+                !byte $00,$3e,$60,$60,$6e,$66,$3e,$00 ; G
+                !byte $00,$66,$66,$7e,$66,$66,$66,$00 ; H
+                !byte $00,$7e,$18,$18,$18,$18,$18,$00 ; T
+                !byte $00,$66,$66,$66,$66,$3c,$18,$00 ; V
+                !byte $00,$7e,$60,$7c,$60,$60,$7e,$00 ; E
+                !byte $00,$66,$76,$7e,$7e,$6e,$66,$00 ; N
+                !byte $00,$78,$6c,$66,$66,$6c,$78,$00 ; D
+                !byte $00,$3c,$66,$66,$66,$66,$3c,$00 ; O
+                !byte $00,$7c,$66,$66,$7c,$6c,$66,$00 ; R
+                !byte $00,$63,$77,$7f,$6b,$63,$63,$00 ; M
+                !byte $00,$18,$3c,$66,$66,$7e,$66,$00 ; A
+                !byte $00,$3c,$66,$60,$60,$66,$3c,$00 ; C
+RowLo           !byte <(RowBuf+0*(LINE_LEN+1)),<(RowBuf+1*(LINE_LEN+1)),<(RowBuf+2*(LINE_LEN+1)),<(RowBuf+3*(LINE_LEN+1)),<(RowBuf+4*(LINE_LEN+1))
+                !byte <(RowBuf+5*(LINE_LEN+1)),<(RowBuf+6*(LINE_LEN+1)),<(RowBuf+7*(LINE_LEN+1)),<(RowBuf+8*(LINE_LEN+1)),<(RowBuf+9*(LINE_LEN+1))
+RowHi           !byte >(RowBuf+0*(LINE_LEN+1)),>(RowBuf+1*(LINE_LEN+1)),>(RowBuf+2*(LINE_LEN+1)),>(RowBuf+3*(LINE_LEN+1)),>(RowBuf+4*(LINE_LEN+1))
+                !byte >(RowBuf+5*(LINE_LEN+1)),>(RowBuf+6*(LINE_LEN+1)),>(RowBuf+7*(LINE_LEN+1)),>(RowBuf+8*(LINE_LEN+1)),>(RowBuf+9*(LINE_LEN+1))
+; The shown lines of the table: string list of the list box
+RowBuf
+                !fill LINE_LEN," "
+                !byte 0
+                !fill LINE_LEN," "
+                !byte 0
+                !fill LINE_LEN," "
+                !byte 0
+                !fill LINE_LEN," "
+                !byte 0
+                !fill LINE_LEN," "
+                !byte 0
+                !fill LINE_LEN," "
+                !byte 0
+                !fill LINE_LEN," "
+                !byte 0
+                !fill LINE_LEN," "
+                !byte 0
+                !fill LINE_LEN," "
+                !byte 0
+                !fill LINE_LEN," "
+                !byte 0
+
+; Manufacturers (8 chars each)
+V_AIRBUS        = 1
+V_BOEING        = 2
+V_EMBRAER       = 3
+V_BOMBARDIER    = 4
+V_ATR           = 5
+V_CESSNA        = 6
+V_PIPER         = 7
+V_BEECH         = 8
+V_GULFSTREAM    = 9
+V_DASSAULT      = 10
+V_FOKKER        = 11
+V_ANTONOV       = 12
+V_LEONARDO      = 13
+V_BAE           = 14
+V_LOCKHEED      = 15
+V_MCDONNELL     = 16
+V_DEHAVILLAND   = 17
+V_PILATUS       = 18
+V_CIRRUS        = 19
+V_DIAMOND       = 20
+V_SAAB          = 21
+V_SUKHOI        = 22
+V_BELL          = 23
+V_EUROCOPTER    = 24
+V_LEARJET       = 25
+V_ROBINSON      = 26
+V_DORNIER       = 27
+V_HAWKER        = 28
+V_SIKORSKY      = 29
+V_COMAC         = 30
+V_ILYUSHIN      = 31
+V_TUPOLEV       = 32
+V_DAHER         = 33
+V_MOONEY        = 34
+V_HONDA         = 35
+V_DOUGLAS       = 36
+V_ROBIN         = 37
+V_EUROFIGHTER   = 38
+VendorTxt       !pet "        "
+                !pet "Airbus  "
+                !pet "Boeing  "
+                !pet "Embraer "
+                !pet "Bombard."
+                !pet "ATR     "
+                !pet "Cessna  "
+                !pet "Piper   "
+                !pet "Beech   "
+                !pet "Gulfstr."
+                !pet "Dassault"
+                !pet "Fokker  "
+                !pet "Antonov "
+                !pet "Leonardo"
+                !pet "BAe     "
+                !pet "Lockheed"
+                !pet "McDonn.D"
+                !pet "DeHavill"
+                !pet "Pilatus "
+                !pet "Cirrus  "
+                !pet "Diamond "
+                !pet "Saab    "
+                !pet "Sukhoi  "
+                !pet "Bell    "
+                !pet "Eurocopt"
+                !pet "Learjet "
+                !pet "Robinson"
+                !pet "Dornier "
+                !pet "Hawker  "
+                !pet "Sikorsky"
+                !pet "Comac   "
+                !pet "Ilyushin"
+                !pet "Tupolev "
+                !pet "Daher   "
+                !pet "Mooney  "
+                !pet "Honda   "
+                !pet "Douglas "
+                !pet "Robin   "
+                !pet "Eurofigh"
+
+; ICAO type designator (ASCII) -> manufacturer. The first matching
+; entry wins. "#": a digit, ".": end of the designator, space: any rest
+VendorPat       !text "A10 "
+                !byte V_LEONARDO
+                !text "A119"
+                !byte V_LEONARDO
+                !text "A129"
+                !byte V_LEONARDO
+                !text "A139"
+                !byte V_LEONARDO
+                !text "A149"
+                !byte V_LEONARDO
+                !text "A169"
+                !byte V_LEONARDO
+                !text "A189"
+                !byte V_LEONARDO
+                !text "C27J"
+                !byte V_LEONARDO
+                !text "EH10"
+                !byte V_LEONARDO
+                !text "A124"
+                !byte V_ANTONOV
+                !text "A140"
+                !byte V_ANTONOV
+                !text "A148"
+                !byte V_ANTONOV
+                !text "A158"
+                !byte V_ANTONOV
+                !text "A225"
+                !byte V_ANTONOV
+                !text "AN  "
+                !byte V_ANTONOV
+                !text "A#  "
+                !byte V_AIRBUS
+                !text "BCS "
+                !byte V_AIRBUS
+                !text "C295"
+                !byte V_AIRBUS
+                !text "AT4 "
+                !byte V_ATR
+                !text "AT7 "
+                !byte V_ATR
+                !text "AS# "
+                !byte V_EUROCOPTER
+                !text "EC# "
+                !byte V_EUROCOPTER
+                !text "AJ27"
+                !byte V_COMAC
+                !text "C919"
+                !byte V_COMAC
+                !text "B190"
+                !byte V_BEECH
+                !text "B350"
+                !byte V_BEECH
+                !text "BE  "
+                !byte V_BEECH
+                !text "PRM1"
+                !byte V_BEECH
+                !text "B06 "
+                !byte V_BELL
+                !text "B212"
+                !byte V_BELL
+                !text "B222"
+                !byte V_BELL
+                !text "B230"
+                !byte V_BELL
+                !text "B40#"
+                !byte V_BELL
+                !text "B412"
+                !byte V_BELL
+                !text "B427"
+                !byte V_BELL
+                !text "B429"
+                !byte V_BELL
+                !text "B430"
+                !byte V_BELL
+                !text "B505"
+                !byte V_BELL
+                !text "B46#"
+                !byte V_BAE
+                !text "RJ  "
+                !byte V_BAE
+                !text "JS  "
+                !byte V_BAE
+                !text "B#  "
+                !byte V_BOEING
+                !text "K35 "
+                !byte V_BOEING
+                !text "E3TF"
+                !byte V_BOEING
+                !text "E3CF"
+                !byte V_BOEING
+                !text "E6. "
+                !byte V_BOEING
+                !text "C17."
+                !byte V_BOEING
+                !text "P8. "
+                !byte V_BOEING
+                !text "H47 "
+                !byte V_BOEING
+                !text "H64 "
+                !byte V_BOEING
+                !text "F15 "
+                !byte V_BOEING
+                !text "F18 "
+                !byte V_BOEING
+                !text "H25 "
+                !byte V_HAWKER
+                !text "HA4T"
+                !byte V_HAWKER
+                !text "H60 "
+                !byte V_SIKORSKY
+                !text "S61 "
+                !byte V_SIKORSKY
+                !text "S76 "
+                !byte V_SIKORSKY
+                !text "S92 "
+                !byte V_SIKORSKY
+                !text "H#  "
+                !byte V_AIRBUS
+                !text "EUFI"
+                !byte V_EUROFIGHTER
+                !text "C130"
+                !byte V_LOCKHEED
+                !text "C30J"
+                !byte V_LOCKHEED
+                !text "C5M "
+                !byte V_LOCKHEED
+                !text "L101"
+                !byte V_LOCKHEED
+                !text "F16 "
+                !byte V_LOCKHEED
+                !text "F22 "
+                !byte V_LOCKHEED
+                !text "F35 "
+                !byte V_LOCKHEED
+                !text "P3. "
+                !byte V_LOCKHEED
+                !text "C#  "
+                !byte V_CESSNA
+                !text "CRJ "
+                !byte V_BOMBARDIER
+                !text "CL# "
+                !byte V_BOMBARDIER
+                !text "GLEX"
+                !byte V_BOMBARDIER
+                !text "GL#T"
+                !byte V_BOMBARDIER
+                !text "GLF "
+                !byte V_GULFSTREAM
+                !text "GA#C"
+                !byte V_GULFSTREAM
+                !text "G150"
+                !byte V_GULFSTREAM
+                !text "G280"
+                !byte V_GULFSTREAM
+                !text "GALX"
+                !byte V_GULFSTREAM
+                !text "LJ  "
+                !byte V_LEARJET
+                !text "DH8 "
+                !byte V_DEHAVILLAND
+                !text "DHC "
+                !byte V_DEHAVILLAND
+                !text "E#  "
+                !byte V_EMBRAER
+                !text "FA  "
+                !byte V_DASSAULT
+                !text "F900"
+                !byte V_DASSAULT
+                !text "F2TH"
+                !byte V_DASSAULT
+                !text "F#  "
+                !byte V_FOKKER
+                !text "MD  "
+                !byte V_MCDONNELL
+                !text "DC  "
+                !byte V_DOUGLAS
+                !text "P28 "
+                !byte V_PIPER
+                !text "P32 "
+                !byte V_PIPER
+                !text "P46 "
+                !byte V_PIPER
+                !text "PA  "
+                !byte V_PIPER
+                !text "PC# "
+                !byte V_PILATUS
+                !text "SR2 "
+                !byte V_CIRRUS
+                !text "S22T"
+                !byte V_CIRRUS
+                !text "SF50"
+                !byte V_CIRRUS
+                !text "SF34"
+                !byte V_SAAB
+                !text "SB20"
+                !byte V_SAAB
+                !text "SU  "
+                !byte V_SUKHOI
+                !text "DA  "
+                !byte V_DIAMOND
+                !text "DV20"
+                !byte V_DIAMOND
+                !text "DR  "
+                !byte V_ROBIN
+                !text "D328"
+                !byte V_DORNIER
+                !text "J328"
+                !byte V_DORNIER
+                !text "D228"
+                !byte V_DORNIER
+                !text "DO  "
+                !byte V_DORNIER
+                !text "IL  "
+                !byte V_ILYUSHIN
+                !text "T#  "
+                !byte V_TUPOLEV
+                !text "TBM "
+                !byte V_DAHER
+                !text "TB  "
+                !byte V_DAHER
+                !text "R22 "
+                !byte V_ROBINSON
+                !text "R44 "
+                !byte V_ROBINSON
+                !text "R66 "
+                !byte V_ROBINSON
+                !text "M20 "
+                !byte V_MOONEY
+                !text "HDJT"
+                !byte V_HONDA
+                !byte 0                         ; end of the table
+
+; HTTP (ASCII)
+Host_Geo        !text "geocoding-api.open-meteo.com",0
+Host_Flights    !text "data-cloud.flightradar24.com",0
+Req_Geo1        !text "GET /v1/search?name=",0
+Req_Geo2        !text "&count=1&language=de HTTP/1.0",13,10
+                !text "Host: geocoding-api.open-meteo.com",13,10,13,10,0
+Req_Fl1         !text "GET /zones/fcgi/feed.js?bounds=",0
+Req_Fl2         !text "&gnd=0&vehicles=0&stats=0 HTTP/1.0",13,10
+                !text "Host: data-cloud.flightradar24.com",13,10,13,10,0
+; Search patterns (ASCII)
+Pat_Name        !text $22,"name",$22,":",$22,0
+Pat_Lat         !text $22,"latitude",$22,":",0
+Pat_Lon         !text $22,"longitude",$22,":",0
+
+Str_Title_App   !pet "Flugradar",0
+
+; Definition of app window
+; type, bits, xpos, ypos, width, height, address of string in title bar, address of wnd proc
+Wnd_FlightRadar !byte WT_FLIGHTRADAR, %00100001, 1, 1, LINE_LEN + 4, LIST_Y + ROWS + 5
+                !byte <Str_Title_App, >Str_Title_App
+                !byte <FR_WndProc, >FR_WndProc
+; Followed by control definitions (necessary for call CreateWindowEx)
+; type, xpos, ypos, width, height, control string (null terminated)
+                ;0
+                !byte CT_MENUBAR, <FRMenubar, >FRMenubar, 0, 0
+                !pet 0
+                ;1
+                !byte CT_LABEL, 1, 2, 4, 1
+                !pet "Ort:",0
+                ;2 (CTRL_EDIT)
+                !byte CT_EDIT_SL, 5, 1, PLACE_LEN + 3, 3
+                !pet 0
+                ;3 (CTRL_BUTTON)
+                !byte CT_BUTTON, 26, 1, 9, 3
+                !pet "Refresh",0
+                ;4
+                !byte CT_LABEL, 1, 5, TEXT_LEN, 1
+StatusText      !pet "Breite,Laenge eingeben, RETURN"
+                !fill TEXT_LEN - 30," "
+                !byte 0
+                ;5 (CTRL_HEADER)
+                !byte CT_FR_HEADER, 2, LIST_Y - 1, LINE_LEN, 1
+                !pet 0
+                ;6 (CTRL_LIST): the shown lines of the flight table
+                !byte CT_LISTBOX, 1, LIST_Y, LINE_LEN + 2, ROWS + 2
+                !pet 0
+                ;7 (CTRL_MODE_NAME)
+                !byte CT_RADIOBUTTONGROUP, 1, 4, 6, 1
+                !pet 0
+                ;8 (CTRL_MODE_COORDS)
+                !byte CT_RADIOBUTTONGROUP, 9, 4, 13, 1
+                !pet 0
+                ; closing zero byte
+                !byte 0
+
+; Status texts (at most TEXT_LEN chars)
+Msg_EnterPlace  !pet "Bitte Ort eingeben",0
+Msg_HintName    !pet "Ort eingeben, RETURN",0
+Msg_HintCoords  !pet "Breite,Laenge eingeben, RETURN",0
+Msg_BadCoords   !pet "Ungueltige Koordinaten",0
+Msg_NoUltimate  !pet "Kein Ultimate Command Interface",0
+Msg_Search      !pet "Suche Ort...",0
+Msg_NotFound    !pet "Ort nicht gefunden",0
+Msg_Load        !pet "Lade Fluege...",0
+Msg_NetError    !pet "Keine Verbindung",0
+Msg_NoData      !pet "Keine Daten erhalten",0
+Txt_Km          !pet " km",0
+
+; Message boxes
+Str_Mess_Help   !pet "Ort oder Koordinaten\(z.B. 51.08,6.32)\eingeben und RETURN\druecken. Die Liste\zeigt die naechsten\Fluege. CRSR links/\rechts: mehr Spalten\CRSR auf/ab: mehr\Zeilen.",0
+Str_Mess_About  !pet "Flugradar\Fluege in der Naehe\fuer GUI64\Daten: Flightradar24\Netz: Ultimate CI",0
+
+; Definition of menu bar
+FRMenubar       !word Menu_FR_Radar, Menu_FR_Help
+Str_FRMenubar   !pet "Radar",0,"?",0
+; Radio buttons of the input mode
+Str_ModeName    !pet "Name",0
+Str_ModeCoords  !pet "Koordinaten",0
+; Definition of menus
+; Format: ID, max_str_len, item_count, StringList
+Menu_FR_Radar   !pet ID_MENU_RADAR,14,5,"Aktualisieren",0,"Umkreis 25 km",0,"Umkreis 50 km",0,"Umkreis 100 km",0,"Beenden",0
+Menu_FR_Help    !pet ID_MENU_HELP,5,2,"Hilfe",0,"Info",0
+
+CodeEnd
+; Buffers behind the program (not part of the file)
+RX_SIZE         = $0300
+RxBuf           = CodeEnd               ; answer of the geocoding API
+RxBufEnd        = (RxBuf + RX_SIZE) & $ff00 ; (page aligned, see UciResult;
+                                        ; +1 byte for the end marker)
+; The request is sent completely before the answer is received, and the
+; flight feed is not buffered, so they share the memory of RxBuf
+ReqBuf          = RxBuf                 ; HTTP request (at most 255 bytes)
+Rec             = RxBuf                 ; fields of an aircraft
+Lines           = Rec + REC_SIZE        ; lines of the flights of the page
+BuffersEnd      = Lines + MAX_FLIGHTS*WIDE_LEN
+!if (RxBufEnd + 1) > ($d000) {
+                !error "RxBuf overlaps $d000"
+}
+!if (BuffersEnd) > ($d000) {
+                !error "Buffers overlap $d000"
+}
