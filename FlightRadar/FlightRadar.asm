@@ -19,12 +19,17 @@
 ; The radius (25, 50 or 100 km) is chosen in the menu.
 ; The list is refreshed every minute while the window is active.
 ;
-; Network: Ultimate 64 / Ultimate II+ / C64U, "Command Interface" must
-; be enabled in the Ultimate settings. The app talks plain HTTP over the
-; TCP socket commands of the Ultimate Command Interface (network target).
+; Network: Ultimate 64 / Ultimate II+ / C64U ("Command Interface" must
+; be enabled in the Ultimate settings) or a WiC64 on the user port. The
+; app finds out by itself which one is there (both: the Ultimate).
+; With the Ultimate it talks plain HTTP over the TCP socket commands of
+; the Ultimate Command Interface (network target), the WiC64 gets the
+; URL (command HTTP GET of its legacy protocol, which every firmware
+; understands).
 ;
-; The app only uses the GUI64 API (gui64.inc.asm) and the Ultimate
-; Command Interface registers ($df1c-$df1f).
+; The app only uses the GUI64 API (gui64.inc.asm), the Ultimate Command
+; Interface registers ($df1c-$df1f) and the user port ($dd00-$dd03,
+; $dd0d).
 
 !source "gui64.inc.asm"
 
@@ -58,7 +63,8 @@ NAME_MAX         = 22               ; place name of the geocoding API
 NAME_SHOWN       = 13               ; place name shown in the status line
 NUM_MAX          = 10               ; latitude/longitude digits
 MAX_FLIGHTS      = 14               ; lines of the flight table
-ROWS             = 10               ; shown lines
+ROWS             = 10               ; shown lines (WIN)
+MAX_ROWS         = 11               ; MAC: one more (see Init)
 LIST_Y           = 7                ; line of the list box
 
 REFRESH_TICKS    = 600              ; 1 minute (timer ticks are 1/10 s)
@@ -104,103 +110,22 @@ NET_SOCKET_READ  = $10
 NET_SOCKET_WRITE = $11
 READ_CHUNK       = 256
 
-!zone Init
-*=$b000
-                lda #WT_FLIGHTRADAR             ; look for window with type "WT_FLIGHTRADAR"
-                sta Param0                      ;
-                jsr GUI_FindWndByType           ;
-                bcc +                           ; if not found, start app
-                stx Param0                      ; otherwise, make this window
-                jmp GUI_SelectTopWindow         ; the top window and leave
-                ; Start app
-+               ldx #<CharList                  ; Register the chars of the
-                ldy #>CharList                  ; table header
-                lda #NUM_APP_CHARS
-                jsr GUI_RegisterChars
-                ldx #<CtrlAction                ; Behavior and look of the
-                ldy #>CtrlAction                ; table header control
-                jsr GUI_SetCtrlActionsRoutine
-                ldx #<PaintCtrls
-                ldy #>PaintCtrls
-                jsr GUI_SetPaintCtrlsRoutine
-                ldx #<Wnd_FlightRadar           ; Create the window with
-                ldy #>Wnd_FlightRadar           ; its controls
-                jsr GUI_CreateWindowEx          ;
-                ;
-                jsr GUI_GetDesign               ; Z=1: WIN, Z=0: MAC
-                bne +
-                dec WindowPosY                  ; WIN: top line of the screen,
-                !byte $2c                       ; so that it ends above the
-                                                ; task bar (skip the next one)
-+               dec WindowHeight                ; MAC: the menu bar is not in
-                jsr GUI_UpdateWindow            ; the window
-                ; Menu
-                jsr GUI_SelectControl0          ; Associate the menu bar
-                ldx #<Str_FRMenubar             ; strings with control 0
-                ldy #>Str_FRMenubar             ;
-                lda #2                          ; 2 strings
-                jsr GUI_SetCtrlStringList       ;
-                ; Table: the list box shows the lines in RowBuf
-                lda #CTRL_LIST
-                jsr GUI_SelectControl
-                lda #$ff                        ; no line highlighted
-                sta ControlHilIndex
-                ldx #<RowBuf
-                ldy #>RowBuf
-                lda #ROWS
-                jsr GUI_SetCtrlStringList
-                ; Input mode: name or coordinates (selected)
-                lda #CTRL_MODE_NAME
-                jsr GUI_SelectControl
-                lda #1
-                sta ControlHilIndex
-                ldx #<Str_ModeName
-                ldy #>Str_ModeName
-                lda #1
-                jsr GUI_SetCtrlStringList
-                lda #CTRL_MODE_COORDS
-                jsr GUI_SelectControl
-                lda #0
-                sta ControlHilIndex
-                ldx #<Str_ModeCoords
-                ldy #>Str_ModeCoords
-                lda #1
-                jsr GUI_SetCtrlStringList
-                ; Place input
-                ldx #PLACE_LEN-1                ; preset with DefaultPlace
--               lda #" "                        ; (filled up with spaces)
-                sta EditBuf,x
-                dex
-                bpl -
-                ldx #0
--               lda DefaultPlace,x
-                beq +
-                sta EditBuf,x
-                inx
-                cpx #PLACE_LEN
-                bne -
-+               stx PendingFetch                ; fetch at once if preset
-                txa
-                pha                             ; caret position
-                lda #CTRL_EDIT
-                jsr GUI_SelectControl
-                lda #<Forbidden                 ; chars that would break
-                sta ControlIndex+EditSL_Forbidden ; the URL
-                lda #>Forbidden
-                sta ControlIndex+EditSL_Forbidden+1
-                ldx #<EditBuf
-                ldy #>EditBuf
-                jsr GUI_SetCtrlString
-                pla
-                ldx #PLACE_LEN
-                jsr GUI_SetEditSLInfo
-                jsr FocusEdit
-                ;
-                ldx #<TimerProc                 ; auto refresh
-                ldy #>TimerProc                 ; (every 1/10 second)
-                jsr GUI_InitTimer
-                jmp GUI_StartTimer
+; WiC64 (user port)
+WIC_DATA         = $dd01            ; port B: data
+WIC_DDR          = $dd03
+WIC_CTRL         = $dd00            ; PA2: high = C64 sends, low = receives
+WIC_CTRL_DDR     = $dd02
+WIC_PA2          = %00000100
+WIC_ICR          = $dd0d            ; FLAG2: handshake of the WiC64
+WIC_FLAG2        = %00010000
+WIC_HTTP_GET     = $01
+WIC_WAIT_SEND    = 2                ; timeouts in units of about 1.1 s:
+WIC_WAIT_RECV    = 16               ; no WiC64 there / answer of the server
 
+*=$b000
+                jmp Init                        ; (at the end: used only once)
+
+!zone Timer
 ; Keyboard input goes to the place input
 FocusEdit       lda #CTRL_EDIT
                 sta WindowFocCtrl
@@ -224,7 +149,12 @@ TimerProc       lda RefreshCnt                  ; count ticks up to
                 bne .rts
                 lda ProgramMode                 ; and no menu or dialog is
                 bne .rts                        ; open
-                lda PendingFetch
+                lda ControlIndex                ; GUI64 goes on with the
+                pha                             ; selected control (a pressed
+                jsr .work                       ; button, the menu bar):
+                pla                             ; keep it selected
+                jmp GUI_SelectControl
+.work           lda PendingFetch
                 beq +
                 jmp DoFetch
 +               lda HaveCoords                  ; refresh due?
@@ -283,7 +213,11 @@ FR_WndProc      lda wndParam0                   ; keys go to the place input:
 ++              jmp ScrollKey                   ; cursor keys: scroll
 +               cmp #EC_LBTNPRESS               ; radio button clicked?
                 bne +
-                jmp SyncMode
+                lda ControlIndex                ; (the clicked control must
+                pha                             ; stay selected: GUI64 needs
+                jsr SyncMode                    ; it for the release of a
+                pla                             ; button and for the menu)
+                jmp GUI_SelectControl
 +               cmp #EC_LBTNRELEASE             ; left mouse button released?
                 bne .leave
                 jsr GUI_IsInCurControl          ; mouse in a control?
@@ -344,7 +278,7 @@ ScrollKey       cmp #KEYCODE_CRSR_LR
                 bne .up
                 lda TopRow                      ; down: are there more lines?
                 clc
-                adc #ROWS
+                adc Rows
                 cmp Count
                 bcs +
                 inc TopRow
@@ -442,12 +376,6 @@ DoFetch         lda #0
                 bne +
                 ldx #<Msg_EnterPlace
                 ldy #>Msg_EnterPlace
-                jmp ShowStatusFocus
-+               lda UCI_IDENT                   ; Ultimate Command Interface?
-                cmp #UCI_ID
-UciCheck        beq +
-                ldx #<Msg_NoUltimate
-                ldy #>Msg_NoUltimate
                 jmp ShowStatusFocus
 +               lda #CTRL_MODE_NAME             ; mode as shown by the radio
                 jsr GUI_SelectControl           ; buttons
@@ -590,9 +518,9 @@ ShowCount       ldx #<StatusText
                 sec                             ; last shown one
                 lda Count
                 sbc TopRow
-                cmp #ROWS
+                cmp Rows
                 bcc +
-                lda #ROWS
+                lda Rows
 +               tax
                 beq +
                 dex
@@ -637,10 +565,10 @@ ShowStatusFocus jsr ShowStatus
 
 ; Copies the shown part of the table to the header and the list labels
 ; (flights sorted by distance): the first column and LINE_LEN - FIX_W
-; chars from the horizontal scroll position on, ROWS lines from TopRow on
+; chars from the horizontal scroll position on, Rows lines from TopRow on
 BuildList       sec                             ; scrolled too far down for
                 lda Count                       ; the flights of now?
-                sbc #ROWS
+                sbc Rows
                 bcs +
                 lda #0
 +               cmp TopRow
@@ -707,7 +635,7 @@ BuildList       sec                             ; scrolled too far down for
                 bpl -
 .next           ldx Idx
                 inx
-                cpx #ROWS
+                cpx Rows
                 bne .row
                 rts
 
@@ -1906,72 +1834,146 @@ IncFB           inc ZP_FB
                 inc ZP_FC
 +               rts
 
+!zone WiC64
+; HTTP GET with the WiC64 (see HttpGet): sends "W", the length of the
+; whole request (low, high), the command and the URL "http://host/path",
+; then receives a dummy byte, the length of the answer (high, low) and
+; the answer (without HTTP header).
+WicGet          lda WIC_CTRL_DDR                ; PA2 is an output
+                ora #WIC_PA2
+                sta WIC_CTRL_DDR
+                lda WIC_CTRL                    ; PA2 high: the WiC64 receives
+                ora #WIC_PA2
+                sta WIC_CTRL
+                lda #$ff                        ; port B is an output
+                sta WIC_DDR
+                lda WIC_ICR                     ; forget an old handshake
+                lda #WIC_WAIT_SEND
+                sta WicTime
+                lda #'W'
+                jsr WicOut
+                bcs HttpFail                    ; no handshake: no WiC64
+                ldy #$ff                        ; length: 4 + "http://" (7)
+-               iny                             ; + host + path (OutPos - 4)
+                lda (ZP_FD),y
+                bne -
+                tya
+                clc
+                adc OutPos
+                adc #7
+                jsr WicOut
+                lda #0
+                jsr WicOut
+                lda #WIC_HTTP_GET
+                jsr WicOut
+                ldx #<Url_Http
+                ldy #>Url_Http
+                jsr SendStr
+                jsr SendHost
+                ldx #<(ReqBuf+4)                ; the path (behind "GET ")
+                ldy #>(ReqBuf+4)
+                jsr SendStr
+                lda #0                          ; port B is an input
+                sta WIC_DDR
+                lda WIC_CTRL                    ; PA2 low: the WiC64 sends
+                and #$ff-WIC_PA2
+                sta WIC_CTRL
+                lda #WIC_WAIT_RECV
+                sta WicTime
+                jsr WicIn                       ; (dummy byte)
+                bcs HttpFail
+                jsr WicIn                       ; length of the answer
+                sta WicLen+1
+                jsr WicIn
+                sta WicLen
+                ldx WicLen+1                    ; less than 3 bytes: an error
+                bne .next                       ; ("!0")
+                cmp #3
+                bcc HttpFail
+.next           lda WicLen
+                bne +
+                lda WicLen+1
+                beq EndData
+                dec WicLen+1
++               dec WicLen
+                jsr WicIn
+                bcs EndData
+                jsr StoreByte
+                jmp .next
+                ; (EndData and HttpFail must stay in reach)
+
+; End of the received data. C=0
+EndData         ldy #0
+                tya
+                sta (ZP_FB),y
+                clc
+                rts
+
+HttpFail        lda #0                          ; no data
+                sta RxBuf
+                sta WIC_DDR                     ; (port B is an input again)
+                sec
+                rts
+
 !zone Http
-; HTTP GET: connects to the host at X/Y (port 80), sends the request in
-; ReqBuf (length OutPos) and receives the answer (until the server
-; closes the connection): to RxBuf (null terminated) or, if RxMode is
-; set, byte by byte to Feed.
+; HTTP GET: sends the request in ReqBuf ("GET " and the path, length
+; OutPos) to the host at X/Y (port 80) and receives the answer (until
+; the server closes the connection): to RxBuf (null terminated) or, if
+; RxMode is set, byte by byte to Feed.
+; Uses the Ultimate Command Interface or, if there is none, a WiC64.
 ; C=1: no connection
 HttpGet         stx ZP_FD
                 sty ZP_FE
-                lda OutPos
-                sta ReqLen
-                jsr UciStart
-                lda #UCI_TARGET_NET             ; connect
-                sta UCI_CMD_DATA
-                lda #NET_TCP_CONNECT
-                sta UCI_CMD_DATA
-                lda #80                         ; port 80
-                sta UCI_CMD_DATA
+                ldx OutPos                      ; end of the request
                 lda #0
-                sta UCI_CMD_DATA
-                ldy #0                          ; host name
--               lda (ZP_FD),y
-                sta UCI_CMD_DATA
-                beq +
-                iny
-                bne -
-+               jsr UciPush
-                lda #0
-                sta StoreOn
-                jsr UciResult
-                jsr ConnectOk
-                bcc +
-                jmp .fail
-+               lda Data0
-                sta Socket
-                ; Send the request
-                jsr UciStart
-                lda #UCI_TARGET_NET
-                sta UCI_CMD_DATA
-                lda #NET_SOCKET_WRITE
-                sta UCI_CMD_DATA
-                lda Socket
-                sta UCI_CMD_DATA
-                ldx #0
--               lda ReqBuf,x
-                sta UCI_CMD_DATA
-                inx
-                cpx ReqLen
-                bne -
-                jsr UciPush
-                jsr UciResult
-                ; Receive the answer
+                sta ReqBuf,x
+                sta Tries
+                sta Tries+1
+                sta GotData
                 lda #<RxBuf
                 sta ZP_FB
                 lda #>RxBuf
                 sta ZP_FC
+                lda UCI_IDENT                   ; Ultimate Command Interface?
+                eor #UCI_ID
+                beq +
+                lda #$80                        ; no: WiC64
++               sta UseWic
+                beq +
+                jmp WicGet
++               lda #NET_TCP_CONNECT            ; connect to port 80 of the
+                ldx #80                         ; host
+                jsr UciCmd
                 lda #0
-                sta Tries
-                sta Tries+1
-                sta GotData
-.read           jsr UciStart
-                lda #UCI_TARGET_NET
                 sta UCI_CMD_DATA
-                lda #NET_SOCKET_READ
+                jsr SendHost
+                lda #0
                 sta UCI_CMD_DATA
-                lda Socket
-                sta UCI_CMD_DATA
+                sta StoreOn
+                jsr UciPush
+                jsr UciResult
+                jsr ConnectOk
+                bcs HttpFail
+                lda Data0
+                sta Socket
+                ; Send the request: "GET /path HTTP/1.0", "Host: name"
+                lda #NET_SOCKET_WRITE
+                jsr UciSock
+                ldx #<ReqBuf
+                ldy #>ReqBuf
+                jsr SendStr
+                ldx #<Req_Tail
+                ldy #>Req_Tail
+                jsr SendStr
+                jsr SendHost
+                ldx #<Req_End
+                ldy #>Req_End
+                jsr SendStr
+                jsr UciPush
+                jsr UciResult
+                ; Receive the answer
+.read           lda #NET_SOCKET_READ
+                jsr UciSock
                 lda #<READ_CHUNK
                 sta UCI_CMD_DATA
                 lda #>READ_CHUNK
@@ -2012,23 +2014,56 @@ HttpGet         stx ZP_FD
                 lda Tries+1
                 cmp #>READ_TRIES
                 bne .read
-.close          ldy #0                          ; end of data
-                tya
-                sta (ZP_FB),y
-                jsr UciStart
-                lda #UCI_TARGET_NET
-                sta UCI_CMD_DATA
-                lda #NET_SOCKET_CLOSE
-                sta UCI_CMD_DATA
-                lda Socket
-                sta UCI_CMD_DATA
+.close          lda #NET_SOCKET_CLOSE
+                jsr UciSock
                 jsr UciPush
                 jsr UciResult
-                clc
+                jmp EndData
+
+; Sends the host name (ZP_FD/FE) or the null terminated string at X/Y
+; (both without the null) to the network device
+SendHost        ldx ZP_FD
+                ldy ZP_FE
+SendStr         stx .src+1
+                sty .src+2
+                ldy #0
+.src            lda $ffff,y
+                beq +
+                jsr NetOut
+                iny
+                bne .src
++               rts
+
+; Sends A to the network device (X and Y are preserved)
+NetOut          bit UseWic
+                bmi WicOut
+                sta UCI_CMD_DATA
                 rts
-.fail           lda #0                          ; no data
-                sta RxBuf
+
+; Sends A to the WiC64. C=1: no handshake
+WicOut          sta WIC_DATA
+                ; fall through
+; Waits for the handshake of the WiC64. C=1: timeout
+; (X and Y are preserved)
+WicWait         lda WicTime
+                sta WicCnt+2
+-               lda WIC_ICR
+                and #WIC_FLAG2
+                bne +
+                dec WicCnt
+                bne -
+                dec WicCnt+1
+                bne -
+                dec WicCnt+2
+                bne -
                 sec
+                rts
++               clc
+                rts
+
+; Receives a byte from the WiC64 in A. C=1: timeout
+WicIn           jsr WicWait
+                lda WIC_DATA
                 rts
 
 !zone Uci
@@ -2050,7 +2085,19 @@ ConnectOk       lda DataCnt                     ; socket number received?
 .no             sec
                 rts
 
-; Ultimate Command Interface: aborts a pending command
+; Ultimate Command Interface: starts the command A of the network
+; target with the socket number or (UciCmd) X as its first parameter
+UciSock         ldx Socket
+UciCmd          pha
+                jsr UciStart
+                lda #UCI_TARGET_NET
+                sta UCI_CMD_DATA
+                pla
+                sta UCI_CMD_DATA
+                stx UCI_CMD_DATA
+                rts
+
+; Aborts a pending command
 UciStart        lda UCI_STATUS
                 and #UCI_STATE
                 beq +
@@ -2093,18 +2140,7 @@ UciResult       lda #0
 .store          ldx StoreOn
                 beq .count
                 stx GotData
-                ldx RxMode
-                beq +
-                jsr Feed
-                jmp .count
-+               ldx ZP_FC
-                cpx #>RxBufEnd
-                bcs .count                      ; buffer full
-                ldy #0
-                sta (ZP_FB),y
-                inc ZP_FB
-                bne .count
-                inc ZP_FC
+                jsr StoreByte
 .count          inc DataCnt
                 bne .data
                 inc DataCnt+1
@@ -2126,6 +2162,21 @@ UciResult       lda #0
                 bne -
                 rts
 
+; Takes the received byte A: to Feed (RxMode) or to ZP_FB/FC (up to the
+; end of RxBuf)
+StoreByte       ldx RxMode
+                beq +
+                jmp Feed
++               ldx ZP_FC
+                cpx #>RxBufEnd
+                bcs +                           ; buffer full
+                ldy #0
+                sta (ZP_FB),y
+                inc ZP_FB
+                bne +
+                inc ZP_FC
++               rts
+
 !zone Data
 ;----------------------------------------------------------------------
 ; Data
@@ -2140,6 +2191,7 @@ Mode            !byte MODE_COORDS
 HScroll         !byte 0                         ; index of ScrollTab
 ScrollOfs       !byte 0
 TopRow          !byte 0                         ; first shown line
+Rows            !byte ROWS                      ; shown lines
 Page            !byte 0                         ; page of MAX_FLIGHTS flights
 Base            !byte 0                         ; flights on the pages before
 First           !byte 0
@@ -2159,7 +2211,10 @@ UrlIdx          !byte 0
 UmlIdx          !byte 0
 GeoFound        !byte 0
 OutPos          !byte 0
-ReqLen          !byte 0
+UseWic          !byte 0                         ; $80: WiC64, 0: Ultimate
+WicTime         !byte 0                         ; timeout of WicWait
+WicCnt          !byte 0,0,0
+WicLen          !word 0                         ; bytes still to receive
 Socket          !byte 0
 StoreOn         !byte 0
 RxMode          !byte 0                         ; 1: received data to Feed
@@ -2284,28 +2339,13 @@ HdrCodes        !byte APP_CHAR0+1,APP_CHAR0+2,APP_CHAR0+3,APP_CHAR0+4,APP_CHAR0+
                 !byte APP_CHAR0+2,APP_CHAR0+2,APP_CHAR0+0,APP_CHAR0+0,APP_CHAR0+0,APP_CHAR0+0,APP_CHAR0+12,APP_CHAR0+8,APP_CHAR0+4,APP_CHAR0+0,APP_CHAR0+0,APP_CHAR0+0
 ; The shown part of them
 HeaderBuf       !fill LINE_LEN,APP_CHAR0
-; App chars: the inverted letters of the column titles
-CharList        !byte $00,$00,$00,$00,$00,$00,$00,$00 ; blank
-                !byte $00,$7e,$60,$7c,$60,$60,$60,$00 ; F
-                !byte $00,$60,$60,$60,$60,$60,$7e,$00 ; L
-                !byte $00,$7e,$18,$18,$18,$18,$7e,$00 ; I
-                !byte $00,$3e,$60,$60,$6e,$66,$3e,$00 ; G
-                !byte $00,$66,$66,$7e,$66,$66,$66,$00 ; H
-                !byte $00,$7e,$18,$18,$18,$18,$18,$00 ; T
-                !byte $00,$66,$66,$66,$66,$3c,$18,$00 ; V
-                !byte $00,$7e,$60,$7c,$60,$60,$7e,$00 ; E
-                !byte $00,$66,$76,$7e,$7e,$6e,$66,$00 ; N
-                !byte $00,$78,$6c,$66,$66,$6c,$78,$00 ; D
-                !byte $00,$3c,$66,$66,$66,$66,$3c,$00 ; O
-                !byte $00,$7c,$66,$66,$7c,$6c,$66,$00 ; R
-                !byte $00,$63,$77,$7f,$6b,$63,$63,$00 ; M
-                !byte $00,$18,$3c,$66,$66,$7e,$66,$00 ; A
-                !byte $00,$3c,$66,$60,$60,$66,$3c,$00 ; C
-RowLo           !byte <(RowBuf+0*(LINE_LEN+1)),<(RowBuf+1*(LINE_LEN+1)),<(RowBuf+2*(LINE_LEN+1)),<(RowBuf+3*(LINE_LEN+1)),<(RowBuf+4*(LINE_LEN+1))
-                !byte <(RowBuf+5*(LINE_LEN+1)),<(RowBuf+6*(LINE_LEN+1)),<(RowBuf+7*(LINE_LEN+1)),<(RowBuf+8*(LINE_LEN+1)),<(RowBuf+9*(LINE_LEN+1))
-RowHi           !byte >(RowBuf+0*(LINE_LEN+1)),>(RowBuf+1*(LINE_LEN+1)),>(RowBuf+2*(LINE_LEN+1)),>(RowBuf+3*(LINE_LEN+1)),>(RowBuf+4*(LINE_LEN+1))
-                !byte >(RowBuf+5*(LINE_LEN+1)),>(RowBuf+6*(LINE_LEN+1)),>(RowBuf+7*(LINE_LEN+1)),>(RowBuf+8*(LINE_LEN+1)),>(RowBuf+9*(LINE_LEN+1))
-; The shown lines of the table: string list of the list box
+; (MAX_ROWS entries)
+RowLo           !byte <(RowBuf+0*(LINE_LEN+1)),<(RowBuf+1*(LINE_LEN+1)),<(RowBuf+2*(LINE_LEN+1)),<(RowBuf+3*(LINE_LEN+1)),<(RowBuf+4*(LINE_LEN+1)),<(RowBuf+5*(LINE_LEN+1))
+                !byte <(RowBuf+6*(LINE_LEN+1)),<(RowBuf+7*(LINE_LEN+1)),<(RowBuf+8*(LINE_LEN+1)),<(RowBuf+9*(LINE_LEN+1)),<(RowBuf+10*(LINE_LEN+1))
+RowHi           !byte >(RowBuf+0*(LINE_LEN+1)),>(RowBuf+1*(LINE_LEN+1)),>(RowBuf+2*(LINE_LEN+1)),>(RowBuf+3*(LINE_LEN+1)),>(RowBuf+4*(LINE_LEN+1)),>(RowBuf+5*(LINE_LEN+1))
+                !byte >(RowBuf+6*(LINE_LEN+1)),>(RowBuf+7*(LINE_LEN+1)),>(RowBuf+8*(LINE_LEN+1)),>(RowBuf+9*(LINE_LEN+1)),>(RowBuf+10*(LINE_LEN+1))
+; The shown lines of the table: string list of the list box (MAX_ROWS
+; lines)
 RowBuf
                 !fill LINE_LEN," "
                 !byte 0
@@ -2327,6 +2367,12 @@ RowBuf
                 !byte 0
                 !fill LINE_LEN," "
                 !byte 0
+                !fill LINE_LEN," "
+                !byte 0
+RowBufEnd
+!if (RowBufEnd - RowBuf) != (MAX_ROWS * (LINE_LEN + 1)) {
+                !error "RowBuf: MAX_ROWS lines"
+}
 
 ; Manufacturers (8 chars each)
 V_AIRBUS        = 1
@@ -2645,11 +2691,14 @@ VendorPat       !text "A10 "
 Host_Geo        !text "geocoding-api.open-meteo.com",0
 Host_Flights    !text "data-cloud.flightradar24.com",0
 Req_Geo1        !text "GET /v1/search?name=",0
-Req_Geo2        !text "&count=1&language=de HTTP/1.0",13,10
-                !text "Host: geocoding-api.open-meteo.com",13,10,13,10,0
+Req_Geo2        !text "&count=1&language=de",0
 Req_Fl1         !text "GET /zones/fcgi/feed.js?bounds=",0
-Req_Fl2         !text "&gnd=0&vehicles=0&stats=0 HTTP/1.0",13,10
-                !text "Host: data-cloud.flightradar24.com",13,10,13,10,0
+Req_Fl2         !text "&gnd=0&vehicles=0&stats=0",0
+; Rest of the request (Ultimate): Req_Tail, host name, Req_End
+Req_Tail        !text " HTTP/1.0",13,10,"Host: ",0
+Req_End         !text 13,10,13,10,0
+; Start of the URL (WiC64)
+Url_Http        !text "http://",0
 ; Search patterns (ASCII)
 Pat_Name        !text $22,"name",$22,":",$22,0
 Pat_Lat         !text $22,"latitude",$22,":",0
@@ -2664,34 +2713,35 @@ Wnd_FlightRadar !byte WT_FLIGHTRADAR, %00100001, 1, 1, LINE_LEN + 4, LIST_Y + RO
                 !byte <FR_WndProc, >FR_WndProc
 ; Followed by control definitions (necessary for call CreateWindowEx)
 ; type, xpos, ypos, width, height, control string (null terminated)
+; (MAC: Init moves the controls one line up and adds a line to the list)
                 ;0
                 !byte CT_MENUBAR, <FRMenubar, >FRMenubar, 0, 0
                 !pet 0
                 ;1
-                !byte CT_LABEL, 1, 2, 4, 1
+Def_Label       !byte CT_LABEL, 1, 2, 4, 1
                 !pet "Ort:",0
                 ;2 (CTRL_EDIT)
-                !byte CT_EDIT_SL, 5, 1, PLACE_LEN + 3, 3
+Def_Edit        !byte CT_EDIT_SL, 5, 1, PLACE_LEN + 3, 3
                 !pet 0
                 ;3 (CTRL_BUTTON)
-                !byte CT_BUTTON, 26, 1, 9, 3
+Def_Button      !byte CT_BUTTON, 26, 1, 9, 3
                 !pet "Refresh",0
                 ;4
-                !byte CT_LABEL, 1, 5, TEXT_LEN, 1
+Def_Status      !byte CT_LABEL, 1, 5, TEXT_LEN, 1
 StatusText      !pet "Breite,Laenge eingeben, RETURN"
                 !fill TEXT_LEN - 30," "
                 !byte 0
                 ;5 (CTRL_HEADER)
-                !byte CT_FR_HEADER, 2, LIST_Y - 1, LINE_LEN, 1
+Def_Header      !byte CT_FR_HEADER, 2, LIST_Y - 1, LINE_LEN, 1
                 !pet 0
                 ;6 (CTRL_LIST): the shown lines of the flight table
-                !byte CT_LISTBOX, 1, LIST_Y, LINE_LEN + 2, ROWS + 2
+Def_List        !byte CT_LISTBOX, 1, LIST_Y, LINE_LEN + 2, ROWS + 2
                 !pet 0
                 ;7 (CTRL_MODE_NAME)
-                !byte CT_RADIOBUTTONGROUP, 1, 4, 6, 1
+Def_ModeName    !byte CT_RADIOBUTTONGROUP, 1, 4, 6, 1
                 !pet 0
                 ;8 (CTRL_MODE_COORDS)
-                !byte CT_RADIOBUTTONGROUP, 9, 4, 13, 1
+Def_ModeCoords  !byte CT_RADIOBUTTONGROUP, 9, 4, 13, 1
                 !pet 0
                 ; closing zero byte
                 !byte 0
@@ -2701,17 +2751,16 @@ Msg_EnterPlace  !pet "Bitte Ort eingeben",0
 Msg_HintName    !pet "Ort eingeben, RETURN",0
 Msg_HintCoords  !pet "Breite,Laenge eingeben, RETURN",0
 Msg_BadCoords   !pet "Ungueltige Koordinaten",0
-Msg_NoUltimate  !pet "Kein Ultimate Command Interface",0
 Msg_Search      !pet "Suche Ort...",0
 Msg_NotFound    !pet "Ort nicht gefunden",0
 Msg_Load        !pet "Lade Fluege...",0
-Msg_NetError    !pet "Keine Verbindung",0
+Msg_NetError    !pet "Keine Verbindung (UCI/WiC64)",0
 Msg_NoData      !pet "Keine Daten erhalten",0
 Txt_Km          !pet " km",0
 
 ; Message boxes
 Str_Mess_Help   !pet "Ort oder Koordinaten\(z.B. 51.08,6.32)\eingeben und RETURN\druecken. Die Liste\zeigt die naechsten\Fluege. CRSR links/\rechts: mehr Spalten\CRSR auf/ab: mehr\Zeilen.",0
-Str_Mess_About  !pet "Flugradar\Fluege in der Naehe\fuer GUI64\Daten: Flightradar24\Netz: Ultimate CI",0
+Str_Mess_About  !pet "Flugradar\Fluege in der Naehe\fuer GUI64\Daten: Flightradar24\Netz: Ultimate/WiC64",0
 
 ; Definition of menu bar
 FRMenubar       !word Menu_FR_Radar, Menu_FR_Help
@@ -2725,7 +2774,143 @@ Menu_FR_Radar   !pet ID_MENU_RADAR,14,5,"Aktualisieren",0,"Umkreis 25 km",0,"Umk
 Menu_FR_Help    !pet ID_MENU_HELP,5,2,"Hilfe",0,"Info",0
 
 CodeEnd
-; Buffers behind the program (not part of the file)
+!zone Init
+;----------------------------------------------------------------------
+; Start of the app. This code and the chars are used only once: the
+; buffers (see below) overwrite them. (GUI64 loads and starts no app
+; while one is running.)
+;----------------------------------------------------------------------
+Init
+                lda #WT_FLIGHTRADAR             ; look for window with type "WT_FLIGHTRADAR"
+                sta Param0                      ;
+                jsr GUI_FindWndByType           ;
+                bcc +                           ; if not found, start app
+                stx Param0                      ; otherwise, make this window
+                jmp GUI_SelectTopWindow         ; the top window and leave
+                ; Start app
++               ldx #<CharList                  ; Register the chars of the
+                ldy #>CharList                  ; table header
+                lda #NUM_APP_CHARS
+                jsr GUI_RegisterChars
+                ldx #<CtrlAction                ; Behavior and look of the
+                ldy #>CtrlAction                ; table header control
+                jsr GUI_SetCtrlActionsRoutine
+                ldx #<PaintCtrls
+                ldy #>PaintCtrls
+                jsr GUI_SetPaintCtrlsRoutine
+                ; MAC: the menu bar is not in the window, so its line is
+                ; free: the controls move one line up, and the table gets
+                ; one line more
+                jsr GUI_GetDesign               ; Z=1: WIN, Z=0: MAC
+                beq +
+                dec Def_Label+2                 ; (ypos)
+                dec Def_Edit+2
+                dec Def_Button+2
+                dec Def_Status+2
+                dec Def_Header+2
+                dec Def_List+2
+                dec Def_ModeName+2
+                dec Def_ModeCoords+2
+                inc Def_List+4                  ; (height)
+                inc Rows
++               ldx #<Wnd_FlightRadar           ; Create the window with
+                ldy #>Wnd_FlightRadar           ; its controls
+                jsr GUI_CreateWindowEx          ;
+                ;
+                jsr GUI_GetDesign               ; Z=1: WIN, Z=0: MAC
+                bne +
+                dec WindowPosY                  ; WIN: top line of the screen,
+                !byte $2c                       ; so that it ends above the
+                                                ; task bar (skip the next one)
++               dec WindowHeight                ; MAC: the menu bar is not in
+                jsr GUI_UpdateWindow            ; the window
+                ; Menu
+                jsr GUI_SelectControl0          ; Associate the menu bar
+                ldx #<Str_FRMenubar             ; strings with control 0
+                ldy #>Str_FRMenubar             ;
+                lda #2                          ; 2 strings
+                jsr GUI_SetCtrlStringList       ;
+                ; Table: the list box shows the lines in RowBuf
+                lda #CTRL_LIST
+                jsr GUI_SelectControl
+                lda #$ff                        ; no line highlighted
+                sta ControlHilIndex
+                ldx #<RowBuf
+                ldy #>RowBuf
+                lda Rows
+                jsr GUI_SetCtrlStringList
+                ; Input mode: name or coordinates (selected)
+                lda #CTRL_MODE_NAME
+                jsr GUI_SelectControl
+                lda #1
+                sta ControlHilIndex
+                ldx #<Str_ModeName
+                ldy #>Str_ModeName
+                lda #1
+                jsr GUI_SetCtrlStringList
+                lda #CTRL_MODE_COORDS
+                jsr GUI_SelectControl
+                lda #0
+                sta ControlHilIndex
+                ldx #<Str_ModeCoords
+                ldy #>Str_ModeCoords
+                lda #1
+                jsr GUI_SetCtrlStringList
+                ; Place input
+                ldx #PLACE_LEN-1                ; preset with DefaultPlace
+-               lda #" "                        ; (filled up with spaces)
+                sta EditBuf,x
+                dex
+                bpl -
+                ldx #0
+-               lda DefaultPlace,x
+                beq +
+                sta EditBuf,x
+                inx
+                cpx #PLACE_LEN
+                bne -
++               stx PendingFetch                ; fetch at once if preset
+                txa
+                pha                             ; caret position
+                lda #CTRL_EDIT
+                jsr GUI_SelectControl
+                lda #<Forbidden                 ; chars that would break
+                sta ControlIndex+EditSL_Forbidden ; the URL
+                lda #>Forbidden
+                sta ControlIndex+EditSL_Forbidden+1
+                ldx #<EditBuf
+                ldy #>EditBuf
+                jsr GUI_SetCtrlString
+                pla
+                ldx #PLACE_LEN
+                jsr GUI_SetEditSLInfo
+                jsr FocusEdit
+                ;
+                ldx #<TimerProc                 ; auto refresh
+                ldy #>TimerProc                 ; (every 1/10 second)
+                jsr GUI_InitTimer
+                jmp GUI_StartTimer
+
+; App chars: the inverted letters of the column titles
+CharList        !byte $00,$00,$00,$00,$00,$00,$00,$00 ; blank
+                !byte $00,$7e,$60,$7c,$60,$60,$60,$00 ; F
+                !byte $00,$60,$60,$60,$60,$60,$7e,$00 ; L
+                !byte $00,$7e,$18,$18,$18,$18,$7e,$00 ; I
+                !byte $00,$3e,$60,$60,$6e,$66,$3e,$00 ; G
+                !byte $00,$66,$66,$7e,$66,$66,$66,$00 ; H
+                !byte $00,$7e,$18,$18,$18,$18,$18,$00 ; T
+                !byte $00,$66,$66,$66,$66,$3c,$18,$00 ; V
+                !byte $00,$7e,$60,$7c,$60,$60,$7e,$00 ; E
+                !byte $00,$66,$76,$7e,$7e,$6e,$66,$00 ; N
+                !byte $00,$78,$6c,$66,$66,$6c,$78,$00 ; D
+                !byte $00,$3c,$66,$66,$66,$66,$3c,$00 ; O
+                !byte $00,$7c,$66,$66,$7c,$6c,$66,$00 ; R
+                !byte $00,$63,$77,$7f,$6b,$63,$63,$00 ; M
+                !byte $00,$18,$3c,$66,$66,$7e,$66,$00 ; A
+                !byte $00,$3c,$66,$60,$60,$66,$3c,$00 ; C
+InitEnd
+
+; Buffers behind the program
 RX_SIZE         = $0300
 RxBuf           = CodeEnd               ; answer of the geocoding API
 RxBufEnd        = (RxBuf + RX_SIZE) & $ff00 ; (page aligned, see UciResult;
@@ -2738,6 +2923,9 @@ Lines           = Rec + REC_SIZE        ; lines of the flights of the page
 BuffersEnd      = Lines + MAX_FLIGHTS*WIDE_LEN
 !if (RxBufEnd + 1) > ($d000) {
                 !error "RxBuf overlaps $d000"
+}
+!if (InitEnd) > ($d000) {
+                !error "File overlaps $d000"
 }
 !if (BuffersEnd) > ($d000) {
                 !error "Buffers overlap $d000"

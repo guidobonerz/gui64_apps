@@ -23,11 +23,11 @@ Screenshots show the GUI64 Mac version.
 
   ![Pathfinder](screenshots/Pathfinder.png)
 
-- [RainRadar](RainRadar/) - Precipitation forecast for the next two hours (like Buienalarm), fetched via the Ultimate Command Interface
+- [RainRadar](RainRadar/) - Precipitation forecast for the next two hours (like Buienalarm), fetched via the Ultimate Command Interface or a WiC64
 
   ![RainRadar](screenshots/RainRadar.png)
 
-- [FlightRadar](FlightRadar/) - The flights around a place or geo coordinates, sorted by distance, in a table: flight number, aircraft vendor and model, altitude, distance, direction, origin and destination, callsign and registration. CRSR left/right scrolls the columns, CRSR up/down the lines (further flights are loaded page by page). The radius (25, 50 or 100 km) is chosen in the menu, the list is refreshed every minute. Fetched via the Ultimate Command Interface
+- [FlightRadar](FlightRadar/) - The flights around a place or geo coordinates, sorted by distance, in a table: flight number, aircraft vendor and model, altitude, distance, direction, origin and destination, callsign and registration. CRSR left/right scrolls the columns, CRSR up/down the lines (further flights are loaded page by page). The radius (25, 50 or 100 km) is chosen in the menu, the list is refreshed every minute. Fetched via the Ultimate Command Interface or a WiC64
 
   ![FlightRadar](screenshots/FlightRadar.png)
 

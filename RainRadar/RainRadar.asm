@@ -13,12 +13,17 @@
 ; light (< 1 mm/h), moderate (1-5 mm/h) and heavy (> 5 mm/h) rain.
 ; The forecast is refreshed every 5 minutes while the window is active.
 ;
-; Network: Ultimate 64 / Ultimate II+ / C64U, "Command Interface" must
-; be enabled in the Ultimate settings. The app talks plain HTTP over the
-; TCP socket commands of the Ultimate Command Interface (network target).
+; Network: Ultimate 64 / Ultimate II+ / C64U ("Command Interface" must
+; be enabled in the Ultimate settings) or a WiC64 on the user port. The
+; app finds out by itself which one is there (both: the Ultimate).
+; With the Ultimate it talks plain HTTP over the TCP socket commands of
+; the Ultimate Command Interface (network target), the WiC64 gets the
+; URL (command HTTP GET of its legacy protocol, which every firmware
+; understands).
 ;
-; The app only uses the GUI64 API (gui64.inc.asm) and the Ultimate
-; Command Interface registers ($df1c-$df1f).
+; The app only uses the GUI64 API (gui64.inc.asm), the Ultimate Command
+; Interface registers ($df1c-$df1f) and the user port ($dd00-$dd03,
+; $dd0d).
 
 !source "gui64.inc.asm"
 
@@ -81,6 +86,18 @@ NET_SOCKET_CLOSE = $09
 NET_SOCKET_READ  = $10
 NET_SOCKET_WRITE = $11
 READ_CHUNK       = 256
+
+; WiC64 (user port)
+WIC_DATA         = $dd01            ; port B: data
+WIC_DDR          = $dd03
+WIC_CTRL         = $dd00            ; PA2: high = C64 sends, low = receives
+WIC_CTRL_DDR     = $dd02
+WIC_PA2          = %00000100
+WIC_ICR          = $dd0d            ; FLAG2: handshake of the WiC64
+WIC_FLAG2        = %00010000
+WIC_HTTP_GET     = $01
+WIC_WAIT_SEND    = 2                ; timeouts in units of about 1.1 s:
+WIC_WAIT_RECV    = 16               ; no WiC64 there / answer of the server
 
 !zone Init
 *=$b000
@@ -193,7 +210,12 @@ TimerProc       lda RefreshCnt                  ; count ticks up to
                 bne .rts
                 lda ProgramMode                 ; and no menu or dialog is
                 bne .rts                        ; open
-                lda PendingFetch
+                lda ControlIndex                ; GUI64 goes on with the
+                pha                             ; selected control (a pressed
+                jsr .work                       ; button, the menu bar):
+                pla                             ; keep it selected
+                jmp GUI_SelectControl
+.work           lda PendingFetch
                 beq +
                 jmp DoFetch
 +               lda HaveCoords                  ; refresh due?
@@ -244,7 +266,11 @@ RR_WndProc      lda wndParam0                   ; keys go to the place input:
                 jmp DoFetch                     ;
 +               cmp #EC_LBTNPRESS               ; radio button clicked?
                 bne +
-                jmp SyncMode
+                lda ControlIndex                ; (the clicked control must
+                pha                             ; stay selected: GUI64 needs
+                jsr SyncMode                    ; it for the release of a
+                pla                             ; button and for the menu)
+                jmp GUI_SelectControl
 +               cmp #EC_LBTNRELEASE             ; left mouse button released?
                 bne .leave
                 jsr GUI_IsInCurControl          ; mouse in a control?
@@ -310,12 +336,6 @@ DoFetch         lda #0
                 bne +
                 ldx #<Msg_EnterPlace
                 ldy #>Msg_EnterPlace
-                jmp ShowStatusFocus
-+               lda UCI_IDENT                   ; Ultimate Command Interface?
-                cmp #UCI_ID
-                beq +
-                ldx #<Msg_NoUltimate
-                ldy #>Msg_NoUltimate
                 jmp ShowStatusFocus
 +               lda #CTRL_MODE_NAME             ; mode as shown by the radio
                 jsr GUI_SelectControl           ; buttons
@@ -1233,70 +1253,144 @@ IncFB           inc ZP_FB
                 inc ZP_FC
 +               rts
 
+!zone WiC64
+; HTTP GET with the WiC64 (see HttpGet): sends "W", the length of the
+; whole request (low, high), the command and the URL "http://host/path",
+; then receives a dummy byte, the length of the answer (high, low) and
+; the answer (without HTTP header).
+WicGet          lda WIC_CTRL_DDR                ; PA2 is an output
+                ora #WIC_PA2
+                sta WIC_CTRL_DDR
+                lda WIC_CTRL                    ; PA2 high: the WiC64 receives
+                ora #WIC_PA2
+                sta WIC_CTRL
+                lda #$ff                        ; port B is an output
+                sta WIC_DDR
+                lda WIC_ICR                     ; forget an old handshake
+                lda #WIC_WAIT_SEND
+                sta WicTime
+                lda #'W'
+                jsr WicOut
+                bcs HttpFail                    ; no handshake: no WiC64
+                ldy #$ff                        ; length: 4 + "http://" (7)
+-               iny                             ; + host + path (OutPos - 4)
+                lda (ZP_FD),y
+                bne -
+                tya
+                clc
+                adc OutPos
+                adc #7
+                jsr WicOut
+                lda #0
+                jsr WicOut
+                lda #WIC_HTTP_GET
+                jsr WicOut
+                ldx #<Url_Http
+                ldy #>Url_Http
+                jsr SendStr
+                jsr SendHost
+                ldx #<(ReqBuf+4)                ; the path (behind "GET ")
+                ldy #>(ReqBuf+4)
+                jsr SendStr
+                lda #0                          ; port B is an input
+                sta WIC_DDR
+                lda WIC_CTRL                    ; PA2 low: the WiC64 sends
+                and #$ff-WIC_PA2
+                sta WIC_CTRL
+                lda #WIC_WAIT_RECV
+                sta WicTime
+                jsr WicIn                       ; (dummy byte)
+                bcs HttpFail
+                jsr WicIn                       ; length of the answer
+                sta WicLen+1
+                jsr WicIn
+                sta WicLen
+                ldx WicLen+1                    ; less than 3 bytes: an error
+                bne .next                       ; ("!0")
+                cmp #3
+                bcc HttpFail
+.next           lda WicLen
+                bne +
+                lda WicLen+1
+                beq EndData
+                dec WicLen+1
++               dec WicLen
+                jsr WicIn
+                bcs EndData
+                jsr StoreByte
+                jmp .next
+                ; (EndData and HttpFail must stay in reach)
+
+; End of the received data. C=0
+EndData         ldy #0
+                tya
+                sta (ZP_FB),y
+                clc
+                rts
+
+HttpFail        lda #0                          ; no data
+                sta RxBuf
+                sta WIC_DDR                     ; (port B is an input again)
+                sec
+                rts
+
 !zone Http
-; HTTP GET: connects to the host at X/Y (port 80), sends the request in
-; ReqBuf (length OutPos) and receives the answer (until the server
-; closes the connection) to RxBuf (null terminated).
+; HTTP GET: sends the request in ReqBuf ("GET " and the path, length
+; OutPos) to the host at X/Y (port 80) and receives the answer (until
+; the server closes the connection) to RxBuf (null terminated).
+; Uses the Ultimate Command Interface or, if there is none, a WiC64.
 ; C=1: no connection
 HttpGet         stx ZP_FD
                 sty ZP_FE
-                lda OutPos
-                sta ReqLen
-                jsr UciStart
-                lda #UCI_TARGET_NET             ; connect
-                sta UCI_CMD_DATA
-                lda #NET_TCP_CONNECT
-                sta UCI_CMD_DATA
-                lda #80                         ; port 80
-                sta UCI_CMD_DATA
+                ldx OutPos                      ; end of the request
                 lda #0
-                sta UCI_CMD_DATA
-                ldy #0                          ; host name
--               lda (ZP_FD),y
-                sta UCI_CMD_DATA
-                beq +
-                iny
-                bne -
-+               jsr UciPush
-                lda #0
-                sta StoreOn
-                jsr UciResult
-                jsr ConnectOk
-                bcc +
-                jmp .fail
-+               lda Data0
-                sta Socket
-                ; Send the request
-                jsr UciStart
-                lda #UCI_TARGET_NET
-                sta UCI_CMD_DATA
-                lda #NET_SOCKET_WRITE
-                sta UCI_CMD_DATA
-                lda Socket
-                sta UCI_CMD_DATA
-                ldx #0
--               lda ReqBuf,x
-                sta UCI_CMD_DATA
-                inx
-                cpx ReqLen
-                bne -
-                jsr UciPush
-                jsr UciResult
-                ; Receive the answer
+                sta ReqBuf,x
+                sta Tries
+                sta Tries+1
                 lda #<RxBuf
                 sta ZP_FB
                 lda #>RxBuf
                 sta ZP_FC
+                lda UCI_IDENT                   ; Ultimate Command Interface?
+                eor #UCI_ID
+                beq +
+                lda #$80                        ; no: WiC64
++               sta UseWic
+                beq +
+                jmp WicGet
++               lda #NET_TCP_CONNECT            ; connect to port 80 of the
+                ldx #80                         ; host
+                jsr UciCmd
                 lda #0
-                sta Tries
-                sta Tries+1
-.read           jsr UciStart
-                lda #UCI_TARGET_NET
                 sta UCI_CMD_DATA
-                lda #NET_SOCKET_READ
+                jsr SendHost
+                lda #0
                 sta UCI_CMD_DATA
-                lda Socket
-                sta UCI_CMD_DATA
+                sta StoreOn
+                jsr UciPush
+                jsr UciResult
+                jsr ConnectOk
+                bcs HttpFail
+                lda Data0
+                sta Socket
+                ; Send the request: "GET /path HTTP/1.0", "Host: name"
+                lda #NET_SOCKET_WRITE
+                jsr UciSock
+                ldx #<ReqBuf
+                ldy #>ReqBuf
+                jsr SendStr
+                ldx #<Req_Tail
+                ldy #>Req_Tail
+                jsr SendStr
+                jsr SendHost
+                ldx #<Req_End
+                ldy #>Req_End
+                jsr SendStr
+                jsr UciPush
+                jsr UciResult
+                ; Receive the answer
+.read           lda #NET_SOCKET_READ
+                jsr UciSock
                 lda #<READ_CHUNK
                 sta UCI_CMD_DATA
                 lda #>READ_CHUNK
@@ -1340,23 +1434,56 @@ HttpGet         stx ZP_FD
                 lda Tries+1
                 cmp #>READ_TRIES
                 bne .read
-.close          ldy #0                          ; end of data
-                tya
-                sta (ZP_FB),y
-                jsr UciStart
-                lda #UCI_TARGET_NET
-                sta UCI_CMD_DATA
-                lda #NET_SOCKET_CLOSE
-                sta UCI_CMD_DATA
-                lda Socket
-                sta UCI_CMD_DATA
+.close          lda #NET_SOCKET_CLOSE
+                jsr UciSock
                 jsr UciPush
                 jsr UciResult
-                clc
+                jmp EndData
+
+; Sends the host name (ZP_FD/FE) or the null terminated string at X/Y
+; (both without the null) to the network device
+SendHost        ldx ZP_FD
+                ldy ZP_FE
+SendStr         stx .src+1
+                sty .src+2
+                ldy #0
+.src            lda $ffff,y
+                beq +
+                jsr NetOut
+                iny
+                bne .src
++               rts
+
+; Sends A to the network device (X and Y are preserved)
+NetOut          bit UseWic
+                bmi WicOut
+                sta UCI_CMD_DATA
                 rts
-.fail           lda #0                          ; no data
-                sta RxBuf
+
+; Sends A to the WiC64. C=1: no handshake
+WicOut          sta WIC_DATA
+                ; fall through
+; Waits for the handshake of the WiC64. C=1: timeout
+; (X and Y are preserved)
+WicWait         lda WicTime
+                sta WicCnt+2
+-               lda WIC_ICR
+                and #WIC_FLAG2
+                bne +
+                dec WicCnt
+                bne -
+                dec WicCnt+1
+                bne -
+                dec WicCnt+2
+                bne -
                 sec
+                rts
++               clc
+                rts
+
+; Receives a byte from the WiC64 in A. C=1: timeout
+WicIn           jsr WicWait
+                lda WIC_DATA
                 rts
 
 !zone Uci
@@ -1378,7 +1505,19 @@ ConnectOk       lda DataCnt                     ; socket number received?
 .no             sec
                 rts
 
-; Ultimate Command Interface: aborts a pending command
+; Ultimate Command Interface: starts the command A of the network
+; target with the socket number or (UciCmd) X as its first parameter
+UciSock         ldx Socket
+UciCmd          pha
+                jsr UciStart
+                lda #UCI_TARGET_NET
+                sta UCI_CMD_DATA
+                pla
+                sta UCI_CMD_DATA
+                stx UCI_CMD_DATA
+                rts
+
+; Aborts a pending command
 UciStart        lda UCI_STATUS
                 and #UCI_STATE
                 beq +
@@ -1420,14 +1559,7 @@ UciResult       lda #0
                 jmp .count
 .store          ldx StoreOn
                 beq .count
-                ldx ZP_FC
-                cpx #>RxBufEnd
-                bcs .count                      ; buffer full
-                ldy #0
-                sta (ZP_FB),y
-                inc ZP_FB
-                bne .count
-                inc ZP_FC
+                jsr StoreByte
 .count          inc DataCnt
                 bne .data
                 inc DataCnt+1
@@ -1448,6 +1580,17 @@ UciResult       lda #0
                 and #UCI_DATA_ACC
                 bne -
                 rts
+
+; Takes the received byte A: to ZP_FB/FC (up to the end of RxBuf)
+StoreByte       ldx ZP_FC
+                cpx #>RxBufEnd
+                bcs +                           ; buffer full
+                ldy #0
+                sta (ZP_FB),y
+                inc ZP_FB
+                bne +
+                inc ZP_FC
++               rts
 
 !zone Control_Action_Paint
 ; X is ControlType
@@ -1520,7 +1663,10 @@ UrlIdx          !byte 0
 UmlIdx          !byte 0
 GeoFound        !byte 0
 OutPos          !byte 0
-ReqLen          !byte 0
+UseWic          !byte 0                         ; $80: WiC64, 0: Ultimate
+WicTime         !byte 0                         ; timeout of WicWait
+WicCnt          !byte 0,0,0
+WicLen          !word 0                         ; bytes still to receive
 Socket          !byte 0
 StoreOn         !byte 0
 DataCnt         !word 0
@@ -1600,13 +1746,16 @@ ThrHi           !byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 Host_Geo        !text "geocoding-api.open-meteo.com",0
 Host_Forecast   !text "api.open-meteo.com",0
 Req_Geo1        !text "GET /v1/search?name=",0
-Req_Geo2        !text "&count=1&language=de HTTP/1.0",13,10
-                !text "Host: geocoding-api.open-meteo.com",13,10,13,10,0
+Req_Geo2        !text "&count=1&language=de",0
 Req_Fc1         !text "GET /v1/forecast?latitude=",0
 Req_Fc2         !text "&longitude=",0
 Req_Fc3         !text "&minutely_15=precipitation&forecast_minutely_15=9"
-                !text "&timezone=auto&format=csv HTTP/1.0",13,10
-                !text "Host: api.open-meteo.com",13,10,13,10,0
+                !text "&timezone=auto&format=csv",0
+; Rest of the request (Ultimate): Req_Tail, host name, Req_End
+Req_Tail        !text " HTTP/1.0",13,10,"Host: ",0
+Req_End         !text 13,10,13,10,0
+; Start of the URL (WiC64)
+Url_Http        !text "http://",0
 ; Search patterns (ASCII)
 Pat_Name        !text $22,"name",$22,":",$22,0
 Pat_Lat         !text $22,"latitude",$22,":",0
@@ -1676,11 +1825,10 @@ Msg_EnterPlace  !pet "Bitte Ort eingeben",0
 Msg_HintName    !pet "Ort eingeben, RETURN",0
 Msg_HintCoords  !pet "Breite,Laenge eingeben, RETURN",0
 Msg_BadCoords   !pet "Ungueltige Koordinaten",0
-Msg_NoUltimate  !pet "Kein Ultimate Command Interface",0
 Msg_Search      !pet "Suche Ort...",0
 Msg_NotFound    !pet "Ort nicht gefunden",0
 Msg_Load        !pet "Lade Vorhersage...",0
-Msg_NetError    !pet "Keine Verbindung",0
+Msg_NetError    !pet "Keine Verbindung (UCI/WiC64)",0
 Msg_NoData      !pet "Keine Vorhersage erhalten",0
 ; Summary
 Txt_NoRain      !pet "Kein Regen bis ",0
@@ -1691,7 +1839,7 @@ Txt_Max         !pet ", max ",0
 Txt_Unit        !pet " mm/h",0
 
 ; Message boxes
-Str_Mess_Help   !pet "Ort oder Koordinaten\(z.B. 51.08,6.32)\eingeben und RETURN\druecken.\Die Kurve zeigt den\Niederschlag der\naechsten 2 Stunden.\Daten: Open-Meteo\Netz: Ultimate CI",0
+Str_Mess_Help   !pet "Ort oder Koordinaten\(z.B. 51.08,6.32)\eingeben und RETURN\druecken.\Die Kurve zeigt den\Niederschlag der\naechsten 2 Stunden.\Daten: Open-Meteo\Netz: Ultimate/WiC64",0
 Str_Mess_About  !pet "Regenradar\Niederschlag der\naechsten 2 Stunden\fuer GUI64",0
 
 ; Definition of menu bar
